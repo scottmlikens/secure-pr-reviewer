@@ -1,0 +1,33 @@
+[workspace]
+resolver = "3"
+members = ["crates/core", "crates/cli"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.90"
+license = "Apache-2.0"
+publish = false
+
+# Dependencies are pinned exactly. This is a security tool: every upgrade is a reviewed change.
+[workspace.dependencies]
+pr-intent-core = { path = "crates/core" }
+anyhow = "=1.0.105"
+clap = { version = "=4.6.10", features = ["derive"] }
+regex = "=1.13.2"
+saphyr = "=0.4.1"
+serde = { version = "=1.0.230", features = ["derive"] }
+serde_json = "=1.0.157"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+dbg_macro = "warn"
+todo = "warn"
+unwrap_used = "warn"
+
+[profile.release]
+codegen-units = 1
+lto = true
+strip = true
