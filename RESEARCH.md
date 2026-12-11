@@ -357,6 +357,29 @@ Assumes a 6k-token cached static prefix. Small = 50 changed lines, medium = abou
 - Skipping the LLM on low-risk PRs roughly halves the monthly figures.
 - Batch pricing (50% off) is only useful for offline replay and evaluation.
 
+### 4.4 Lowest-barrier model access (checked 2026-12-11)
+
+The LLM layer is optional and only adds to the deterministic engine, so its reach depends on how cheaply people can turn it on. The options, from lowest barrier to highest:
+
+1. **GitHub Models is gone.** It was the obvious zero-cost choice (`GITHUB_TOKEN` + `models: read`), but GitHub closed it to new customers in June 2026 and [retired it on July 30, 2026](https://github.blog/changelog/2026-07-30-github-models-is-now-retired/). The inference API and BYOK endpoints no longer exist.
+2. **Copilot through the built-in token: lowest barrier for anyone who already has Copilot.**
+   - Since [July 2, 2026](https://github.blog/changelog/2026-07-02-copilot-cli-no-longer-needs-a-personal-access-token-in-github-actions/), Copilot CLI in Actions authenticates with the workflow's `GITHUB_TOKEN` and `permissions: copilot-requests: write`. There is no secret and no new vendor.
+   - In organization repos, the policy "Allow use of Copilot CLI billed to the organization" must be on. It is on by default where the Copilot CLI policy is enabled. Usage is metered in AI credits to the organization. In personal repos it bills the owner's seat.
+   - Caveats:
+     - It is an agent CLI (`npm i -g @github/copilot`). We would pin its version and run it with no tools pre-approved; non-interactive runs deny anything not pre-approved.
+     - It must run in a job with no other secrets.
+     - GitHub's own docs warn about prompt injection from fork PRs.
+   - ⚠ Unverified: whether Copilot Free is eligible, and whether the model can be chosen.
+3. **Bring your own key, OpenAI-compatible.** One adapter covers OpenAI, Azure AI Foundry, Gemini, Groq, OpenRouter, Mistral, and self-hosted Ollama/vLLM/LiteLLM. Anthropic also has a native adapter (§6).
+   - Free tiers exist (Google AI Studio, Groq, OpenRouter, Mistral, Cerebras).
+   - Most free tiers may use prompts for training, and their limits change often. They are fine for public repositories but not for private code.
+4. **A local model on the runner.** It needs no account, and code never leaves the runner. But hosted runners are CPU-only, so small models are slow and weak judges. It makes sense only as an opt-in, or on self-hosted GPU runners.
+
+**Plan:**
+- Ship adapters in the order Copilot, then OpenAI-compatible, then Anthropic.
+- Send only the hunks behind findings plus the capability diff (week 2's `capabilities` output), not the whole PR. That keeps requests inside small-model and free-tier limits.
+- The deterministic engine stays the free, always-on core.
+
 ---
 
 ## 5. GitHub integration
@@ -581,7 +604,9 @@ allow:   []                # baseline exceptions, reviewed via CODEOWNERS
 
 ## 7. MVP plan (about 4 weeks, solo)
 
-> **Status (2026-12-11): week 1 done.**
+> **Status (2026-12-11): week 2 done.** See the week-2 note below the table.
+>
+> **Week 1:**
 > - **Built:** workspace; CI with fmt, clippy, tests, cargo-deny and zizmor; diff ingestion from fixtures and local git; file classifier; intent parser; W1–W11 workflow rules; S1–S7/X1 shell rules; 19-fixture corpus.
 > - **Replayed:** 1,161 real CI commits with 0% FAIL and 0.9% WARN (`scripts/replay.sh`).
 > - **Moved to week 3:** `dist init` and PR files API ingestion, alongside the rest of the GitHub client and release pipeline.
@@ -593,7 +618,44 @@ allow:   []                # baseline exceptions, reviewed via CODEOWNERS
 | 2 | ast-grep rule loader and about 40 rules (H, O, N, L, B families). Manifest and lockfile analyzers. Capability-diff JSON. **Intent scope table (§3.2)** and verdict logic. Corpus grown to about 40 fixtures, including benign look-alikes (honestly described telemetry, legitimate postinstall, Go `init()` driver registration). |
 | 3 | GitHub reads, check run + annotations, sticky comment, job summary. node24 shim. `audit` subcommand. Release pipeline: immutable releases, attestations, SHA-256 manifest. Test matrix: ubuntu x64/arm64 and ubuntu-slim (the Action is Linux-only, see §10). **Tag v0.1.0: deterministic only.** |
 | 4 | `replay` command over about 200–1,000 historical public PRs to measure the benign false-positive rate. Precision/recall report on the corpus. Tune severities and path roles. Docs: threat model, required-check setup tiers (§5.1), and the event-policy opt-in for public repos. Dogfood. **v0.1.x hardening.** |
-| later | LLM "what is this PR really?" layer (§4): an independent description of the diff compared against the claim; raise-only; BYOK. Ships after the benchmark exists. |
+| later | LLM "what is this PR really?" layer (§4): an independent description of the diff compared against the claim; raise-only. Model access per §4.4: Copilot via the built-in token first, then BYOK. Ships after the benchmark exists. |
+
+> **Week 2 (2026-12-11):**
+> - **Source analyzer:**
+>   - Covers JS/TS, Python, Go, Rust, Ruby, PHP, JVM, C-family, Lua, PowerShell and Perl.
+>   - **Design change:** a per-language comment/string lexer plus API patterns instead of ast-grep. This keeps tree-sitter's C toolchain and silent error recovery out of the binary, for the same reason the shell analyzer is hand-written.
+>   - Severity comes from *when* code runs: runtime, test, build, install, IDE, git hook, agent or CI.
+>   - Rules:
+>     - C1–C6: network, processes, environment, credential files, decode-and-execute, OIDC.
+>     - X2: environment or credentials together with network access.
+>     - N1: exfiltration hosts and raw IPs.
+>     - O4–O6: entropy, mangling, eval.
+>     - H1: Go `init`/`TestMain`.
+>     - Command strings passed to process APIs are shell-analyzed.
+> - **Hooks (H2–H10):** npm/composer lifecycle scripts (and the repository files they run), `.pth`, `build.rs`/`.cargo/config`, Makefile/autotools/CMake/Dockerfile, Gradle wrappers, git hooks and `.gitattributes`, devcontainers, VS Code tasks and settings, pre-commit, and AI-agent hooks, MCP servers and instruction files.
+> - **Dependencies:**
+>   - L1–L4: lockfile hash swaps, new download hosts, source swaps, lockfile-only changes, and git/URL/fork dependencies.
+>   - Lockfile formats: npm, yarn (v1 and berry), pnpm, Cargo, Go, Poetry, uv, PDM, Pipenv, Bundler and Composer.
+> - **Everywhere:**
+>   - O1–O3 and O5: bidi, invisible and confusable characters, and hidden code.
+>   - O7: text addressed to AI reviewers, in files and in the PR text.
+>   - B1/B2: binaries, including the xz pattern of a test blob plus build edits.
+>   - M1/M2: `[skip ci]` on code; shell syntax in branch names, titles and file names.
+> - **Scope (§3.2):** the title category raises new capabilities, and I1 flags a `docs` PR that changes code beyond comments.
+>   - Moved code is recognized across files.
+>   - Repository policy (`.github/pr-intent.yml`, read from the base branch only, never able to hide a critical finding) is the trusted override from §3.4.
+>   - The report now includes a `capabilities` summary (the capability diff).
+> - **Fixes from week 1:**
+>   - 64-hex SHA-256 action pins count as pinned.
+>   - Composite actions in fixture directories that no workflow references are capped at Low.
+> - **Corpus:** 53 fixtures (35 malicious, 18 benign). Replay over all commits: see the README.
+> - **Reviewed** with the `pr-review` skill before commit. It found six problems, all fixed with regression tests:
+>   - lockfiles over 2 MiB skipped L1/L2 (lockfiles now get a 64 MiB limit, and anything larger is U1 High);
+>   - code in `fixtures/` was never analyzed;
+>   - `npm run <x>` and Composer `@x` indirection hid install scripts;
+>   - non-ASCII lockfile keys panicked;
+>   - the policy was read from the merge base instead of the base tip;
+>   - a quadratic lexer path.
 
 **Out of scope for v0.1–0.2:**
 - GitHub App or SaaS; GitLab; LSP; autofix.

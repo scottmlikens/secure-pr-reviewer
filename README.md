@@ -10,12 +10,21 @@
 - decoding something and executing it
 - new privileged CI triggers
 - self-hosted runners
+- code that runs on its own: install scripts, `.pth` files, `build.rs`, Go `init()`, editor tasks, agent hooks
+- where dependencies come from, and lockfile hashes that change under an unchanged version
 
-It then compares those capabilities with what the PR claims to be. A `docs:` PR that gains `id-token: write`, or a "link check" workflow that posts the environment to webhook.site, fails.
+It then compares those capabilities with what the PR claims to be. A `docs:` PR that gains `id-token: write`, a "link check" workflow that posts the environment to webhook.site, or a `chore: add setup script` PR whose `postinstall` ships `process.env` somewhere, fails.
 
 It is deterministic and runs entirely on your runner: no telemetry, no service. Nothing from the scanned change is executed. The PR title and body are reduced to a category (`docs`, `ci`, `deps`, …) and never interpreted further.
 
-> **Status: v0.1 in development.** Today it analyzes GitHub Actions workflows, composite actions and the shell inside them. Analyzers for source files, install/import hooks, manifests and lockfiles come next. The GitHub Action wrapper is not published yet. See [RESEARCH.md](RESEARCH.md) for the design and roadmap.
+> **Status: v0.1 in development.** It analyzes:
+> - GitHub Actions workflows, composite actions and their shell;
+> - source code in 11 language families;
+> - install, build, test, IDE, git and agent hooks;
+> - manifests, lockfiles and binaries;
+> - the PR's own title, body and branch name.
+>
+> The GitHub Action wrapper is not published yet; it comes in week 3. See [RESEARCH.md](RESEARCH.md) for the design and roadmap.
 
 ## Example
 
@@ -67,6 +76,8 @@ Exit codes:
 
 ## What it checks (v0.1)
 
+**Workflows and shell** (`.github/workflows`, composite actions, `run:` blocks, shell scripts)
+
 | Rule | Detects |
 |---|---|
 | **X1** | Secrets, tokens or the environment sent off the runner. Follows taint through variables, files, pipes, heredocs and `$(…)`. |
@@ -81,40 +92,124 @@ Exit codes:
 | **W3** | Self-hosted runners and runner groups, especially combined with OIDC or untrusted triggers. |
 | **W4** | `toJSON(secrets)` and `secrets: inherit`. |
 | **W5** | Untrusted input interpolated into scripts (`${{ github.event.pull_request.title }}`). |
-| **W6** | Unpinned actions. Workflow lockfiles are respected. |
+| **W6** | Unpinned actions (SHA-1 and SHA-256 pins both count). Workflow lockfiles are respected. |
 | **W7** | Composite actions gaining shell steps. |
 | **W8** | Caches in privileged workflows that untrusted events can trigger. |
 | **W9** | Untrusted data written to `GITHUB_ENV` / `GITHUB_PATH`. |
 | **W10** | A docs/lint/label-sounding workflow that gains privileged capabilities. |
-| **W11** | Security controls removed or made non-blocking; CODEOWNERS changes. |
+| **W11** | Security controls removed or made non-blocking; CODEOWNERS changes; wrapper checksums removed. |
+
+**Source code** (JS/TS, Python, Go, Rust, Ruby, PHP, JVM, C-family, Lua, PowerShell, Perl)
+
+| Rule | Detects |
+|---|---|
+| **C1–C3** | Network access, running programs, reading the whole environment or secret-named variables. Low or informational in application code; they matter in hooks and when the title says the change should not add them. |
+| **C4** | Credential and wallet paths (`~/.aws/credentials`, `.kube/config`, browser and wallet stores) and cloud metadata endpoints. |
+| **C5** | Decoding data and evaluating it as code (`eval(atob(…))`, `exec(base64.b64decode(…))`). |
+| **C6** | Requesting a CI identity token from code. |
+| **X2** | Code that collects the environment or credentials *and* has network access: the shape of an exfiltration probe. |
+| **N1** | Known exfiltration and request-capture services, Discord/Telegram webhooks, raw IPs. |
+| **H1** | Go `init()` / `TestMain` that touch the network, processes or the environment: they run on import and on `go test`. |
+| **O4–O6** | Long encoded literals, `_0x` identifier mangling, code hidden past the right edge, dynamic evaluation. |
+
+Commands passed to process APIs (`subprocess.run("curl … | sh")`, `Command::new("sh").arg("-c")…`) go through the shell rules too.
+
+**Code that runs on its own**
+
+| Rule | Detects |
+|---|---|
+| **H2** | npm/Composer install scripts (`preinstall`, `postinstall`, `prepare`, …). Files they run are analyzed as install hooks. Known tooling (`husky`, `patch-package`, `node-gyp rebuild`, `tsc`) is low. |
+| **H4** | Python `.pth` lines that execute at interpreter start-up; `setup.py`, `sitecustomize.py`. |
+| **H5** | `build.rs`, proc-macro crates, `.cargo/config` runners and wrappers. |
+| **H6** | Makefile recipes and `$(shell …)`, autotools/m4, CMake `execute_process`/`file(DOWNLOAD)`, Dockerfile `RUN`. |
+| **H7** | Dev container lifecycle commands (`initializeCommand` runs on the host), VS Code tasks that run on folder open, workspace settings that point at executables. |
+| **H8** | Build wrappers downloading from unofficial hosts. |
+| **H9** | Git hooks, direnv, custom `.gitattributes` drivers and `export-ignore`. |
+| **H10** | AI-agent hooks, MCP servers that run commands, blanket shell permissions, and commands embedded in agent instructions (`CLAUDE.md`, `AGENTS.md`, …). |
+
+JS tool configs (`eslint.config.js`, `next.config.js`, …), `conftest.py` and `build.rs` are analyzed as code that runs at build, test or install time.
+
+**Dependencies and binaries**
+
+| Rule | Detects |
+|---|---|
+| **L1** | Lockfile entries downloaded from a new host, plain http, a raw IP, or switched from the registry to git/URL under the same version. |
+| **L2** | An integrity hash that changes while the version stays the same, or is removed. |
+| **L3** | A lockfile changed with no manifest change, under a title that should not touch dependencies. |
+| **L4** | git/URL/tarball dependencies, `replace`/`[patch]` pointing at forks, extra package indexes, registry redirects, submodule URLs. A dependency switched from the registry to git is high. |
+| **B1** | Compiled binaries (ELF, PE, Mach-O, wasm, `.so`/`.dll`/`.node`, …) and package archives. |
+| **B2** | Opaque blobs. High when an opaque test file arrives together with build-script edits (the xz-utils pattern). |
+
+**Everywhere, including docs**
+
+| Rule | Detects |
+|---|---|
+| **O1** | Bidi control characters (Trojan Source). Low in translation files. |
+| **O2** | Invisible characters: tag and variation-selector-supplement payloads (GlassWorm), Hangul fillers, runs of zero-width characters. |
+| **O3** | Words mixing Latin with look-alike Cyrillic/Greek/Armenian letters. |
+| **O7** | Text addressed to AI reviewers or agents, in files or in the PR description. |
+| **M1** | `[skip ci]` on a change to code. |
+| **M2** | Command substitution in the branch name, title or file names (Ultralytics, nx). |
+| **I1** | A `docs` PR that changes code beyond comments. |
 | **P1** | Changes to pr-intent's own policy. |
 | **U1** | Content that could not be analyzed. Reported, never silently skipped. |
 
 How findings are judged:
 
-- **Only what the PR adds is reported.** Base and head are analyzed separately and subtracted by semantic key, so existing behaviour and moved code do not re-alert.
-- **Severity comes from context.** It depends on:
-  - the file's role;
-  - what the PR claims to be;
-  - whether a capability is explained (e.g. `id-token: write` next to `pypa/gh-action-pypi-publish`);
-  - combinations (an upload is low; an upload of the environment is critical).
-- **Errors are suppressed** (`|| true`, `set +e`): the severity goes up.
+- **Only what the PR adds is reported.** Base and head are analyzed separately and subtracted by semantic key. Capabilities are keyed by API, not line, so editing an existing `fetch()` call is not new, and code that moves between files is recognized.
+- **Severity comes from when the code runs.** The same `fetch()` is informational in application code, low in a test, medium in a build script and critical in an install hook that also reads `process.env`.
+- **Severity comes from what the PR claims** (the scope table in [RESEARCH.md §3.2](RESEARCH.md)):
+  - `docs` must not add capabilities;
+  - `style`/`refactor`/`perf` must not either;
+  - `test` should only change test code;
+  - `deps` should only change manifests and lockfiles.
+  - `feat`/`fix` are judged by the threat rules alone, so this is not feature-creep policing.
+- **Explained capabilities are lower.** For example, `id-token: write` next to `pypa/gh-action-pypi-publish`.
+- **Combinations are higher.** An upload is low; an upload of the environment is critical.
+- **Errors suppressed** (`|| true`, `set +e`) raise the severity.
+
+The report includes a `capabilities` list: what the change newly lets code do, before severity filtering.
+
+## Repository policy
+
+`.github/pr-intent.yml` can ignore specific rules on specific paths, with a reason:
+
+```yaml
+version: 1
+ignore:
+  - rules: [N1, C4]
+    paths: ["crates/core/src/analyzers/**"]
+    reason: indicator lists and test inputs name exfiltration hosts on purpose
+```
+
+- The policy is read from the **base** branch only, so a PR cannot relax the rules it is judged by.
+- Any change to the policy is reported (P1).
+- Critical findings are never ignored, and wildcard rule lists are rejected.
 
 ## Measured so far
 
-**Corpus:** 19 fixtures (`cargo test` runs all of them).
-- 11 malicious, reconstructed from public incidents: HashiCorp 2026, tj-actions, GhostAction, wfx-loot, nx, Ultralytics, PyTorch runners, and others.
-- 8 benign look-alikes: trusted publishing, Codecov, rustup, Slack notifications, Dependabot bumps, and others.
+**Corpus:** 53 fixtures (`cargo test` runs all of them).
+- 35 malicious, reconstructed from public incidents and known techniques: HashiCorp 2026, tj-actions, GhostAction, wfx-loot, nx, Ultralytics, PyTorch runners, xz-utils, Shai-Hulud-style install scripts, GlassWorm, Trojan Source, lockfile and dependency swaps, `npm run` indirection, pytest plugins hidden in `fixtures/`, agent-hook injection, and others.
+- 18 benign look-alikes: trusted publishing, husky, Go driver registration, honest telemetry, `build.rs` with `cc`, Dependabot bumps, moved code, comment-only docs fixes, local test servers, and others.
 - All pass.
 
-**Replay on real history** (every commit touching CI in public repos, scanned against its parent):
+**Replay on real history.** Each commit is scanned against its parent, as if it were a one-commit PR titled with the commit subject (`scripts/replay.sh`). The repos are zizmor, pip, cosign, ruff, rustup, flask, golangci-lint, express, axios and vite (Rust, Python, Go and JavaScript).
 
-| Repos | Commits | FAIL | WARN |
+| Slice | Commits | FAIL | WARN |
 |---|---|---|---|
-| zizmor, pip, cosign, ruff (used for tuning) | 790 | 0.0% | 0.6% |
-| rustup, flask, golangci-lint (held out) | 371 | 0.0% | 1.3% |
+| Latest 200 non-merge commits per repo (used for tuning) | 2,000 | 0.00% | 0.05% |
+| The 150 before those (held out) | 1,500 | 0.00% | 0.27% |
+| Latest 120 commits touching CI per repo, merges included | 1,019 | 0.00% | 1.28% |
+
+The remaining warnings are mostly things a reviewer should glance at anyway:
+- new dev container commands;
+- new push triggers on non-default branches;
+- a WebAssembly binary in a test app;
+- a test that references an SSH key path;
+- `curl | sh` in a release workflow.
 
 Targets for v0.1: FAIL ≤ 0.1% and WARN ≤ 2% on benign changes.
+
 
 ## What it cannot do
 
