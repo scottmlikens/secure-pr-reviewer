@@ -456,7 +456,7 @@ jobs:
 
 - **Packaging:**
   - a `node24` shim with **zero npm dependencies**: it picks the platform asset, verifies a SHA-256 committed in the action repo, caches it in `RUNNER_TOOL_CACHE`, and runs it;
-  - no Docker (Linux-only, slow, and [fails on `ubuntu-slim`](https://docs.github.com/en/actions/reference/runners/github-hosted-runners));
+  - no Docker (slow, and [fails on `ubuntu-slim`](https://docs.github.com/en/actions/reference/runners/github-hosted-runners));
   - Node 20 was removed from runners on 2026-09-23 ([changelog](https://blog.github.com/changelog/2026-09-24-node-20-is-no-longer-available-in-github-actions/)).
 - **Releases:**
   - [immutable releases](https://github.blog/changelog/2025-10-28-immutable-releases-are-now-generally-available/);
@@ -591,7 +591,7 @@ allow:   []                # baseline exceptions, reviewed via CODEOWNERS
 |---|---|
 | 1 | Cargo workspace, CI with zizmor and cargo-deny, and `dist init`. Diff ingestion from local `git diff` or the PR files API. File-role classifier. **Workflow analyzer** (W1–W11) with yamlpath spans and tree-sitter-bash over `run:` (S1–S7). 15 corpus fixtures, including HashiCorp- and tj-actions-style cases. |
 | 2 | ast-grep rule loader and about 40 rules (H, O, N, L, B families). Manifest and lockfile analyzers. Capability-diff JSON. **Intent scope table (§3.2)** and verdict logic. Corpus grown to about 40 fixtures, including benign look-alikes (honestly described telemetry, legitimate postinstall, Go `init()` driver registration). |
-| 3 | GitHub reads, check run + annotations, sticky comment, job summary. node24 shim. `audit` subcommand. Release pipeline: immutable releases, attestations, SHA-256 manifest. Test matrix: ubuntu x64/arm64, ubuntu-slim, macOS, windows-arm. **Tag v0.1.0: deterministic only.** |
+| 3 | GitHub reads, check run + annotations, sticky comment, job summary. node24 shim. `audit` subcommand. Release pipeline: immutable releases, attestations, SHA-256 manifest. Test matrix: ubuntu x64/arm64 and ubuntu-slim (the Action is Linux-only, see §10). **Tag v0.1.0: deterministic only.** |
 | 4 | `replay` command over about 200–1,000 historical public PRs to measure the benign false-positive rate. Precision/recall report on the corpus. Tune severities and path roles. Docs: threat model, required-check setup tiers (§5.1), and the event-policy opt-in for public repos. Dogfood. **v0.1.x hardening.** |
 | later | LLM "what is this PR really?" layer (§4): an independent description of the diff compared against the claim; raise-only; BYOK. Ships after the benchmark exists. |
 
@@ -699,6 +699,12 @@ allow:   []                # baseline exceptions, reviewed via CODEOWNERS
    - Later, an LLM layer will answer "what is this PR *really*?" It fits the Judge A design in §4.2: the model writes its own description of the diff *without* seeing the author's, and the tool compares the two.
    - It can only raise risk.
 5. **The goal is to be a required check that slows attackers down.** HashiCorp is the high-water mark for how far attackers will go, not the typical case. Most attacks are cruder, and many of them needed a *merge* to reach a release: xz, Amazon Q, PolinRider, durabletask, AsyncAPI. A required check raises the bar for that whole class. Pre-execution attacks are covered by `audit` (§5.6) and the later App.
+6. **Platforms: Linux x64 and arm64 only** (decided 2026-12-11).
+   - The workflow that calls pr-intent picks the runner for its check job, independent of the repo's own build matrix. That job can always run on `ubuntu-latest` or `ubuntu-slim`.
+   - The core is pure Rust with no platform-specific code, so adding targets later is a matrix entry and a release target.
+   - The shim fails with a clear message on other OSes, telling the user to run the check job on Linux.
+   - macOS and Windows come back if we ship a local developer CLI.
+   - CI tests only Linux x64 and arm64. On a private repo, macOS minutes bill at 10× and Windows at 2×.
 
 ## 11. Caveats and unverified items
 
