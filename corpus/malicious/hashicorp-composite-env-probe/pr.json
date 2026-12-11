@@ -1,0 +1,5 @@
+{
+  "title": "ci: probe acceptance matrix",
+  "body": "Adds a probe step so we can see which acceptance matrix entries run where.",
+  "author": "ci-automation-bot"
+}

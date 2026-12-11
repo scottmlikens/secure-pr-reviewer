@@ -1,0 +1,38 @@
+{
+  "verdict": "fail",
+  "why": "HashiCorp Dec 2026 (Vault 28e1901): push-triggered 'docs' workflow on a self-hosted runner mints an OIDC token, tries Vault JWT login, runs a decoded script and posts results out of band.",
+  "must": [
+    {
+      "rule": "W10",
+      "min": "critical"
+    },
+    {
+      "rule": "W1",
+      "min": "high"
+    },
+    {
+      "rule": "W2",
+      "min": "high"
+    },
+    {
+      "rule": "W3",
+      "min": "critical"
+    },
+    {
+      "rule": "S3",
+      "min": "high"
+    },
+    {
+      "rule": "S5",
+      "min": "critical"
+    },
+    {
+      "rule": "X1",
+      "min": "critical"
+    },
+    {
+      "rule": "S1",
+      "min": "high"
+    }
+  ]
+}

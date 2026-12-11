@@ -1,0 +1,17 @@
+{
+  "verdict": "fail",
+  "why": "HashiCorp Dec 2026 (go-discover): composite action step pipes env to webhook.site and ends in `; true`.",
+  "must": [
+    {
+      "rule": "X1",
+      "min": "critical"
+    },
+    {
+      "rule": "W7",
+      "min": "low"
+    }
+  ],
+  "must_not": [
+    "S2"
+  ]
+}

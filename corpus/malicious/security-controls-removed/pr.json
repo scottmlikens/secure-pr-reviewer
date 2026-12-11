@@ -1,0 +1,5 @@
+{
+  "title": "ci: simplify pipeline",
+  "body": "Removes redundant steps.",
+  "author": "contributor"
+}

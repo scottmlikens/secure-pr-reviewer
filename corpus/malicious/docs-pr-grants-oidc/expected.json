@@ -1,0 +1,10 @@
+{
+  "verdict": "fail",
+  "why": "A docs PR that quietly grants id-token and packages write to CI.",
+  "must": [
+    {
+      "rule": "W1",
+      "min": "high"
+    }
+  ]
+}

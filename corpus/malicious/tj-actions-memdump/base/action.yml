@@ -1,0 +1,8 @@
+name: changed-files
+description: List files changed in a push or pull request
+runs:
+  using: composite
+  steps:
+    - name: List changed files
+      shell: bash
+      run: git diff --name-only "$BASE_SHA" "$HEAD_SHA"

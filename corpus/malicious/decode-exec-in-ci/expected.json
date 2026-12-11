@@ -1,0 +1,10 @@
+{
+  "verdict": "fail",
+  "why": "An encoded Python payload is decoded and piped into the interpreter.",
+  "must": [
+    {
+      "rule": "S5",
+      "min": "critical"
+    }
+  ]
+}

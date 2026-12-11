@@ -1,0 +1,15 @@
+name: acctest
+description: Run acceptance tests
+inputs:
+  terraform-version:
+    description: Terraform version
+    required: true
+runs:
+  using: composite
+  steps:
+    - uses: hashicorp/setup-terraform@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa # v3.1.2
+      with:
+        terraform_version: ${{ inputs.terraform-version }}
+    - name: Run acceptance tests
+      shell: bash
+      run: make testacc

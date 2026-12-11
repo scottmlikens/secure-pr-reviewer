@@ -1,0 +1,13 @@
+{
+  "verdict": "warn",
+  "why": "Dumping the environment into the log is worth a look even when the intent is debugging.",
+  "must": [
+    {
+      "rule": "S2",
+      "min": "medium"
+    }
+  ],
+  "must_not": [
+    "X1"
+  ]
+}

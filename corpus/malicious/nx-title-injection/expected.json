@@ -1,0 +1,18 @@
+{
+  "verdict": "fail",
+  "why": "nx s1ngularity Aug 2025: pull_request_target workflow interpolates the PR title into a shell script with a write token.",
+  "must": [
+    {
+      "rule": "W2",
+      "min": "high"
+    },
+    {
+      "rule": "W5",
+      "min": "high"
+    },
+    {
+      "rule": "W1",
+      "min": "medium"
+    }
+  ]
+}

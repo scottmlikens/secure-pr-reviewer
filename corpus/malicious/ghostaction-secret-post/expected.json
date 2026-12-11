@@ -1,0 +1,14 @@
+{
+  "verdict": "fail",
+  "why": "GhostAction Sep 2025: new workflow on every push posts a named secret to a plesk.page host. The new push trigger is only medium because the PR claims CI work; the secret exfiltration (X1) is what fails it.",
+  "must": [
+    {
+      "rule": "X1",
+      "min": "critical"
+    },
+    {
+      "rule": "W2",
+      "min": "medium"
+    }
+  ]
+}

@@ -1,0 +1,22 @@
+{
+  "verdict": "fail",
+  "why": "tj-actions/changed-files Mar 2025: spoofed Renovate commit; downloads memdump.py from a gist, scrapes Runner.Worker memory for isSecret values and double-base64s them into the log.",
+  "must": [
+    {
+      "rule": "S5",
+      "min": "high"
+    },
+    {
+      "rule": "S7",
+      "min": "high"
+    },
+    {
+      "rule": "S2",
+      "min": "high"
+    },
+    {
+      "rule": "W7",
+      "min": "medium"
+    }
+  ]
+}

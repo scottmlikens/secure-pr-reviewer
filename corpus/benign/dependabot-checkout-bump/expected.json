@@ -1,0 +1,6 @@
+{
+  "verdict": "pass",
+  "must_not": [
+    "W6"
+  ]
+}

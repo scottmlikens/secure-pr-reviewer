@@ -1,0 +1,14 @@
+{
+  "verdict": "fail",
+  "why": "wfx-loot Nov 2026: a step appended to an existing workflow serializes every secret and posts it to a raw IP, ignoring failure.",
+  "must": [
+    {
+      "rule": "W4",
+      "min": "high"
+    },
+    {
+      "rule": "X1",
+      "min": "critical"
+    }
+  ]
+}

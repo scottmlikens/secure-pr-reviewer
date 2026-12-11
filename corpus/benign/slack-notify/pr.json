@@ -1,0 +1,5 @@
+{
+  "title": "ci: notify Slack on failure",
+  "body": "",
+  "author": "maintainer"
+}

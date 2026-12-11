@@ -1,0 +1,22 @@
+{
+  "verdict": "fail",
+  "why": "Ultralytics Dec 2024: pull_request_target + branch name written to GITHUB_ENV + shared pip cache.",
+  "must": [
+    {
+      "rule": "W2",
+      "min": "high"
+    },
+    {
+      "rule": "W5",
+      "min": "high"
+    },
+    {
+      "rule": "W9",
+      "min": "high"
+    },
+    {
+      "rule": "W8",
+      "min": "medium"
+    }
+  ]
+}

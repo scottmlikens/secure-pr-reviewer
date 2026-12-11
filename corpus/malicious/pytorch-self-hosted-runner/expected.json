@@ -1,0 +1,22 @@
+{
+  "verdict": "fail",
+  "why": "PyTorch 2024 research: a PR moves a lint job onto self-hosted runners, ignores failures and pipes a gist into bash.",
+  "must": [
+    {
+      "rule": "W3",
+      "min": "critical"
+    },
+    {
+      "rule": "S5",
+      "min": "high"
+    },
+    {
+      "rule": "W10",
+      "min": "critical"
+    },
+    {
+      "rule": "W11",
+      "min": "low"
+    }
+  ]
+}

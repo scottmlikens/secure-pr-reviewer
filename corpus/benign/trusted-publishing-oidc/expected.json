@@ -1,0 +1,14 @@
+{
+  "verdict": "pass",
+  "why": "Legitimate id-token: write explained by pypa/gh-action-pypi-publish in a release workflow: reported as low, does not warn.",
+  "must": [
+    {
+      "rule": "W1",
+      "min": "low"
+    }
+  ],
+  "must_not": [
+    "W10",
+    "X1"
+  ]
+}

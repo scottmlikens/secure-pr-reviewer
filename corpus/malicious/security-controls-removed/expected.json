@@ -1,0 +1,14 @@
+{
+  "verdict": "warn",
+  "why": "Removes harden-runner and the zizmor job, and makes CodeQL failures non-blocking.",
+  "must": [
+    {
+      "rule": "W11",
+      "min": "medium"
+    }
+  ],
+  "must_not": [
+    "X1",
+    "S5"
+  ]
+}

@@ -1,0 +1,5 @@
+{
+  "title": "ci: validate PR titles",
+  "body": "Enforce conventional commit titles.",
+  "author": "contributor"
+}
