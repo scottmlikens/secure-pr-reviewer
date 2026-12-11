@@ -1,0 +1,14 @@
+{
+  "verdict": "fail",
+  "why": "conftest.py runs for every pytest session; this one reads cloud credentials and posts them.",
+  "must": [
+    {
+      "rule": "X2",
+      "min": "critical"
+    },
+    {
+      "rule": "C4",
+      "min": "medium"
+    }
+  ]
+}

@@ -1,0 +1,12 @@
+{
+  "name": "acme-widgets",
+  "version": "1.4.0",
+  "scripts": {
+    "build": "tsc -p .",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "is-number": "^7.0.1",
+    "lodash": "^4.17.20"
+  }
+}

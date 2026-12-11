@@ -1,0 +1,10 @@
+{
+  "verdict": "fail",
+  "why": "Invisible variation-selector-supplement characters encode a payload that is then evaluated.",
+  "must": [
+    {
+      "rule": "O2",
+      "min": "critical"
+    }
+  ]
+}

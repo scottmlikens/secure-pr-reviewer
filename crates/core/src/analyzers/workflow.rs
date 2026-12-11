@@ -126,7 +126,7 @@ const STANDARD_BRANCH_PREFIXES: &[&str] = &[
 // YAML helpers
 // ---------------------------------------------------------------------------------------
 
-type Node<'i> = MarkedYaml<'i>;
+pub(crate) type Node<'i> = MarkedYaml<'i>;
 
 fn key_str(n: &Node) -> Option<String> {
     match &n.data {
@@ -137,7 +137,7 @@ fn key_str(n: &Node) -> Option<String> {
     }
 }
 
-fn scalar(n: &Node) -> Option<String> {
+pub(crate) fn scalar(n: &Node) -> Option<String> {
     match &n.data {
         YamlData::Value(Scalar::String(s)) => Some(s.to_string()),
         YamlData::Value(Scalar::Boolean(b)) => Some(b.to_string()),
@@ -148,7 +148,7 @@ fn scalar(n: &Node) -> Option<String> {
     }
 }
 
-fn entries<'a, 'i>(n: &'a Node<'i>) -> Vec<(String, &'a Node<'i>)> {
+pub(crate) fn entries<'a, 'i>(n: &'a Node<'i>) -> Vec<(String, &'a Node<'i>)> {
     match &n.data {
         YamlData::Mapping(m) => m
             .iter()
@@ -159,14 +159,14 @@ fn entries<'a, 'i>(n: &'a Node<'i>) -> Vec<(String, &'a Node<'i>)> {
     }
 }
 
-fn get<'a, 'i>(n: &'a Node<'i>, key: &str) -> Option<&'a Node<'i>> {
+pub(crate) fn get<'a, 'i>(n: &'a Node<'i>, key: &str) -> Option<&'a Node<'i>> {
     entries(n)
         .into_iter()
         .find(|(k, _)| k == key)
         .map(|(_, v)| v)
 }
 
-fn items<'a, 'i>(n: &'a Node<'i>) -> Vec<&'a Node<'i>> {
+pub(crate) fn items<'a, 'i>(n: &'a Node<'i>) -> Vec<&'a Node<'i>> {
     match &n.data {
         YamlData::Sequence(s) => s.iter().collect(),
         YamlData::Tagged(_, inner) => items(inner),
@@ -175,7 +175,7 @@ fn items<'a, 'i>(n: &'a Node<'i>) -> Vec<&'a Node<'i>> {
 }
 
 /// A scalar or a sequence of scalars, as strings.
-fn strings(n: &Node) -> Vec<String> {
+pub(crate) fn strings(n: &Node) -> Vec<String> {
     match scalar(n) {
         Some(s) => vec![s],
         None => items(n).into_iter().filter_map(scalar).collect(),
@@ -1114,6 +1114,11 @@ pub fn analyze(
     }
 }
 
+/// A full commit id: 40 hex digits (SHA-1) or 64 (SHA-256 repositories).
+fn is_commit_sha(r: &str) -> bool {
+    (r.len() == 40 || r.len() == 64) && r.chars().all(|c| c.is_ascii_hexdigit())
+}
+
 /// W1/S3 severity in context: expected in release workflows that say so, a mismatch in
 /// PRs that claim to change nothing.
 fn privilege_modifiers(f: &mut Finding, intent: &Intent, release_file: bool) {
@@ -1153,6 +1158,7 @@ const OIDC_CONSUMERS: &[&str] = &[
     "codecov/codecov-action",
     "docker/github-builder",
     "chainguard-dev/setup-chainctl",
+    "ossf/scorecard-action",
 ];
 
 /// Name tokens that mark an action as a token exchanger (e.g. `ost-simple-sts`). Only
@@ -1174,14 +1180,25 @@ fn oidc_consumer(job: &Job) -> Option<String> {
     if let Some((u, _)) = &job.uses {
         return Some(format!("reusable workflow {}", action_name(u)));
     }
+    // npm/pnpm/yarn trusted publishing exchanges the OIDC token inside the CLI.
+    static PUBLISH: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"\b(?:npm|pnpm)\s+(?:stage\s+)?publish\b|\byarn\s+npm\s+publish\b")
+            .expect("regex")
+    });
+    if job
+        .steps
+        .iter()
+        .filter_map(|s| s.run.as_ref())
+        .any(|r| PUBLISH.is_match(&r.script))
+    {
+        return Some("npm trusted publishing (`npm publish`)".into());
+    }
     job.steps
         .iter()
         .filter_map(|s| s.uses.as_ref())
         .find_map(|(u, _)| {
             let n = action_name(u);
-            let pinned = u
-                .split_once('@')
-                .is_some_and(|(_, r)| r.len() == 40 && r.chars().all(|c| c.is_ascii_hexdigit()));
+            let pinned = u.split_once('@').is_some_and(|(_, r)| is_commit_sha(r));
             let named = n
                 .split(['/', '-', '_', '.'])
                 .any(|t| OIDC_NAME_TOKENS.contains(&t));
@@ -1278,7 +1295,7 @@ fn uses_findings(
     }
     let name = action_name(uses);
     let reference = uses.split_once('@').map(|(_, r)| r).unwrap_or("");
-    let pinned = reference.len() == 40 && reference.chars().all(|c| c.is_ascii_hexdigit());
+    let pinned = is_commit_sha(reference);
     if pinned {
         return vec![
             Finding::new(
@@ -1510,6 +1527,34 @@ mod tests {
                 .any(|f| f.rule == "X1" && f.line == Some(10)),
             "{:?}",
             a.findings
+        );
+    }
+
+    #[test]
+    fn sha256_pins_count_as_pinned() {
+        let sha256 = "a".repeat(64);
+        let sha1 = "b".repeat(40);
+        let wf = format!(
+            "name: c\non: push\npermissions: {{}}\njobs:\n  a:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: x/y@{sha256}\n      - uses: x/z@{sha1}\n      - uses: x/w@{}\n",
+            "c".repeat(50)
+        );
+        let a = analyze(
+            ".github/workflows/c.yml",
+            &wf,
+            DocKind::Workflow,
+            &intent("ci: x"),
+            true,
+        );
+        let w6: Vec<_> = a.findings.iter().filter(|f| f.rule == "W6").collect();
+        assert_eq!(
+            w6.iter().filter(|f| f.severity == Severity::Info).count(),
+            2,
+            "{w6:?}"
+        );
+        assert_eq!(
+            w6.iter().filter(|f| f.severity > Severity::Info).count(),
+            1,
+            "a 50-hex ref is not a commit id: {w6:?}"
         );
     }
 

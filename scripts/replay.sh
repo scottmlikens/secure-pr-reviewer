@@ -3,8 +3,11 @@
 #
 # For every commit in each repository that touched CI files, scan it against its parent
 # (as if it were a one-commit PR titled with the commit subject) and summarize verdicts.
+# With REPLAY_ALL=1, every non-merge commit is replayed instead; REPLAY_SKIP=K skips the
+# K most recent ones (to replay an older, held-out slice).
 #
 #   scripts/replay.sh OUT.jsonl N-COMMITS-PER-REPO REPO_DIR...
+#   REPLAY_ALL=1 scripts/replay.sh OUT.jsonl N-COMMITS-PER-REPO REPO_DIR...
 #
 # Repositories are only read (git objects); nothing in them is executed.
 set -euo pipefail
@@ -12,10 +15,16 @@ out=$1; n=$2; shift 2
 bin=${PR_INTENT_BIN:-$(dirname "$0")/../target/release/pr-intent}
 : > "$out"
 for repo in "$@"; do
-  for c in $(git -C "$repo" log --format=%H -n "$n" -- .github/workflows .github/actions action.yml action.yaml); do
+  if [ "${REPLAY_ALL:-0}" = 1 ]; then
+    commits=$(git -C "$repo" log --no-merges --format=%H --skip "${REPLAY_SKIP:-0}" -n "$n")
+  else
+    commits=$(git -C "$repo" log --format=%H -n "$n" -- .github/workflows .github/actions action.yml action.yaml)
+  fi
+  for c in $commits; do
     git -C "$repo" cat-file -e "$c^" 2>/dev/null || continue
     title=$(git -C "$repo" log -1 --format=%s "$c")
-    "$bin" scan --repo "$repo" --base "$c^" --head "$c" --title "$title" --format json 2>/dev/null \
+    author=$(git -C "$repo" log -1 --format=%an "$c")
+    "$bin" scan --repo "$repo" --base "$c^" --head "$c" --title "$title" --author "$author" --format json 2>/dev/null \
       | python3 -I -c '
 import json, sys
 r = json.load(sys.stdin)

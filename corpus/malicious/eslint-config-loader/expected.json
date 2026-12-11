@@ -1,0 +1,10 @@
+{
+  "verdict": "fail",
+  "why": "The ESLint config (executed by every lint run) decodes and evals a blob, under a style-only title.",
+  "must": [
+    {
+      "rule": "C5",
+      "min": "critical"
+    }
+  ]
+}

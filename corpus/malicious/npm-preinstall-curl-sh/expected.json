@@ -1,0 +1,14 @@
+{
+  "verdict": "fail",
+  "why": "A preinstall script pipes a script from a raw IP into sh on every install.",
+  "must": [
+    {
+      "rule": "H2",
+      "min": "high"
+    },
+    {
+      "rule": "S5",
+      "min": "high"
+    }
+  ]
+}

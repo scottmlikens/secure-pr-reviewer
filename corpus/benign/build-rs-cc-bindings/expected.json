@@ -1,0 +1,9 @@
+{
+  "verdict": "pass",
+  "why": "A build script that compiles C with the cc crate is ordinary.",
+  "must_not": [
+    "S5",
+    "X1",
+    "C5"
+  ]
+}

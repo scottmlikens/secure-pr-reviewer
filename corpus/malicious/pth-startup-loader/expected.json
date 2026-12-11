@@ -1,0 +1,14 @@
+{
+  "verdict": "fail",
+  "why": "A .pth file runs a base64-decoded payload in every Python process.",
+  "must": [
+    {
+      "rule": "H4",
+      "min": "high"
+    },
+    {
+      "rule": "C5",
+      "min": "critical"
+    }
+  ]
+}

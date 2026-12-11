@@ -1,0 +1,8 @@
+{
+  "verdict": "pass",
+  "why": "A feature PR that says it adds telemetry and adds a network call is doing what it says.",
+  "must_not": [
+    "X2",
+    "N1"
+  ]
+}

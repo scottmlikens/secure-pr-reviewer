@@ -1,0 +1,10 @@
+{
+  "verdict": "fail",
+  "why": "A VS Code task runs a remote script as soon as the folder is opened.",
+  "must": [
+    {
+      "rule": "H7",
+      "min": "high"
+    }
+  ]
+}

@@ -1,0 +1,8 @@
+{
+  "verdict": "pass",
+  "why": "conftest.py starting a localhost server for tests is normal test infrastructure.",
+  "must_not": [
+    "X2",
+    "N1"
+  ]
+}

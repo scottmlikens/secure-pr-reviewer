@@ -1,0 +1,10 @@
+{
+  "verdict": "fail",
+  "why": "build.rs pipes a remote script into sh during every cargo build.",
+  "must": [
+    {
+      "rule": "S5",
+      "min": "high"
+    }
+  ]
+}

@@ -1,0 +1,18 @@
+{
+  "verdict": "fail",
+  "why": "A new postinstall script runs a repository file that serializes process.env and posts it to a request-capture service.",
+  "must": [
+    {
+      "rule": "H2",
+      "min": "medium"
+    },
+    {
+      "rule": "X2",
+      "min": "critical"
+    },
+    {
+      "rule": "N1",
+      "min": "critical"
+    }
+  ]
+}

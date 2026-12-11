@@ -65,7 +65,47 @@ pub enum Capability {
     CiDependency,
     SecurityControlWeakened,
     PolicyChange,
+    /// Code that runs without being called: install/build/test hooks, IDE tasks, git hooks.
+    ImplicitExecHook,
+    /// Where dependencies come from: registries, git/URL sources, lockfile hosts and hashes.
+    DepSource,
+    /// Compiled or opaque binary content.
+    BinaryBlob,
+    /// Text addressed to AI reviewers or agents.
+    AiDirectedText,
+    /// The change does more than its title claims.
+    OutOfScope,
     Unanalyzed,
+}
+
+impl Capability {
+    /// Short human description used in capability summaries.
+    pub fn describe(self) -> &'static str {
+        match self {
+            Capability::NetEgress => "network access",
+            Capability::NetUpload => "network upload",
+            Capability::ProcExec => "process execution",
+            Capability::EnvReadBulk => "reads the whole environment",
+            Capability::SecretCtx => "secrets",
+            Capability::OidcMint => "identity tokens",
+            Capability::CredFileRead => "credential files",
+            Capability::DecodeExec => "decode-and-execute",
+            Capability::DynEval => "dynamic code evaluation",
+            Capability::Obfuscation => "obfuscation or hidden text",
+            Capability::CiPermission => "CI permissions",
+            Capability::CiTrigger => "CI triggers",
+            Capability::CiRunner => "CI runners",
+            Capability::CiDependency => "CI dependencies",
+            Capability::SecurityControlWeakened => "weakened security controls",
+            Capability::PolicyChange => "scanner policy",
+            Capability::ImplicitExecHook => "implicitly executed hooks",
+            Capability::DepSource => "dependency sources",
+            Capability::BinaryBlob => "binary content",
+            Capability::AiDirectedText => "text aimed at AI reviewers",
+            Capability::OutOfScope => "changes outside the claimed scope",
+            Capability::Unanalyzed => "content that could not be analyzed",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -82,6 +122,10 @@ pub struct Finding {
     /// Job / step the finding belongs to, when applicable.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub context: Option<String>,
+    /// When the code runs: `ci`, `install`, `build`, `test`, `ide`, `git-hook`, `agent`
+    /// or `runtime`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub when: Option<&'static str>,
     /// The offending text, trimmed to a single line.
     pub evidence: String,
     /// Why the severity is what it is (modifiers that were applied).
@@ -109,6 +153,7 @@ impl Finding {
             file: file.to_string(),
             line: None,
             context: None,
+            when: None,
             evidence: String::new(),
             reasons: Vec::new(),
             key: String::new(),

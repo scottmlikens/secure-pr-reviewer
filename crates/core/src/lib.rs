@@ -12,6 +12,7 @@ pub mod corpus;
 pub mod engine;
 pub mod finding;
 pub mod intent;
+pub mod policy;
 pub mod report;
 
 pub use engine::{Options, Report, Verdict, analyze};

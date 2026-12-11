@@ -1,0 +1,10 @@
+{
+  "verdict": "fail",
+  "why": "lodash 4.17.20 keeps its version but gets a different integrity hash: different code under a trusted version.",
+  "must": [
+    {
+      "rule": "L2",
+      "min": "critical"
+    }
+  ]
+}

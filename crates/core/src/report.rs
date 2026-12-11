@@ -15,7 +15,8 @@ pub fn sanitize(s: &str) -> String {
         let invisible = matches!(c as u32,
             0x00..=0x08 | 0x0B..=0x1F | 0x7F..=0x9F
             | 0x200B..=0x200F | 0x202A..=0x202E | 0x2060..=0x2069 | 0xFEFF
-            | 0xFE00..=0xFE0F | 0xE0000..=0xE007F | 0xE0100..=0xE01EF);
+            | 0xFE00..=0xFE0F | 0xE0000..=0xE007F | 0xE0100..=0xE01EF
+            | 0x180E | 0x115F | 0x1160 | 0x3164 | 0xFFA0 | 0x00AD);
         if invisible {
             let _ = write!(out, "\\u{{{:x}}}", c as u32);
         } else {
@@ -92,6 +93,30 @@ pub fn render_text(r: &Report) -> String {
             f.role.as_str(),
             if f.analyzed { "" } else { " — not analyzed" }
         );
+    }
+    if !r.capabilities.is_empty() {
+        let mut first = true;
+        for c in &r.capabilities {
+            let files: Vec<String> = c.files.iter().take(3).map(|f| sanitize(f)).collect();
+            let more = if c.files.len() > 3 {
+                format!(" +{} more", c.files.len() - 3)
+            } else {
+                String::new()
+            };
+            let when = if c.when.is_empty() {
+                String::new()
+            } else {
+                format!(" [{}]", c.when.join(", "))
+            };
+            let _ = writeln!(
+                o,
+                "{}{} in {}{more}{when}",
+                if first { "Adds     " } else { "         " },
+                c.description,
+                files.join(", ")
+            );
+            first = false;
+        }
     }
     let _ = writeln!(o);
 

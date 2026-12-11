@@ -1,0 +1,10 @@
+{
+  "verdict": "fail",
+  "why": "A Makefile $(shell) call posts the environment to a request-capture service on every make.",
+  "must": [
+    {
+      "rule": "X1",
+      "min": "high"
+    }
+  ]
+}

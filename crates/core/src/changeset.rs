@@ -10,6 +10,18 @@ use serde::{Deserialize, Serialize};
 
 /// Files larger than this are not analyzed (and are reported as unanalyzed).
 pub const MAX_FILE_BYTES: usize = 2 * 1024 * 1024;
+/// Lockfiles of large monorepos routinely exceed 2 MiB, and their integrity checks are
+/// among the most important, so they get a much larger limit.
+pub const MAX_LOCKFILE_BYTES: usize = 64 * 1024 * 1024;
+
+/// The size limit for a path.
+pub fn max_bytes_for(path: &str) -> usize {
+    if crate::classify::classify(path) == crate::classify::FileRole::Lockfile {
+        MAX_LOCKFILE_BYTES
+    } else {
+        MAX_FILE_BYTES
+    }
+}
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PrMeta {
@@ -34,21 +46,83 @@ pub enum ChangeStatus {
     Renamed,
 }
 
+/// What a binary file is, judged from its leading bytes (never from its name).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BinKind {
+    /// Native code or bytecode that a machine or VM loads directly.
+    Executable(&'static str),
+    /// A compressed or archive container whose contents are opaque.
+    Archive(&'static str),
+    Other,
+}
+
+impl BinKind {
+    pub fn sniff(bytes: &[u8]) -> BinKind {
+        const EXEC: &[(&[u8], &str)] = &[
+            (b"\x7fELF", "ELF binary"),
+            (b"\xfe\xed\xfa\xce", "Mach-O binary"),
+            (b"\xfe\xed\xfa\xcf", "Mach-O binary"),
+            (b"\xce\xfa\xed\xfe", "Mach-O binary"),
+            (b"\xcf\xfa\xed\xfe", "Mach-O binary"),
+            (b"\xca\xfe\xba\xbe", "Mach-O universal binary or Java class"),
+            (b"\x00asm", "WebAssembly module"),
+            (b"dex\n", "Android DEX bytecode"),
+        ];
+        const ARCHIVE: &[(&[u8], &str)] = &[
+            (b"PK\x03\x04", "zip archive (jar/whl/apk/zip)"),
+            (b"\xfd7zXZ\x00", "xz archive"),
+            (b"\x1f\x8b", "gzip archive"),
+            (b"BZh", "bzip2 archive"),
+            (b"\x28\xb5\x2f\xfd", "zstd archive"),
+            (b"7z\xbc\xaf\x27\x1c", "7z archive"),
+            (b"\x5d\x00\x00", "lzma archive"),
+            (b"Rar!", "rar archive"),
+        ];
+        if let Some((_, k)) = EXEC.iter().find(|(m, _)| bytes.starts_with(m)) {
+            return BinKind::Executable(k);
+        }
+        // PE: "MZ" header whose e_lfanew points at "PE\0\0".
+        if bytes.starts_with(b"MZ") && bytes.len() >= 0x40 {
+            let off =
+                u32::from_le_bytes([bytes[0x3c], bytes[0x3d], bytes[0x3e], bytes[0x3f]]) as usize;
+            if bytes.get(off..off + 4) == Some(b"PE\0\0") {
+                return BinKind::Executable("Windows PE binary");
+            }
+        }
+        if let Some((_, k)) = ARCHIVE.iter().find(|(m, _)| bytes.starts_with(m)) {
+            return BinKind::Archive(k);
+        }
+        BinKind::Other
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum Content {
     Text(String),
-    Binary { size: usize },
-    TooLarge { size: usize },
+    Binary { size: usize, kind: BinKind },
+    TooLarge { size: usize, kind: BinKind },
 }
 
 impl Content {
     pub fn from_bytes(bytes: Vec<u8>) -> Content {
-        if bytes.len() > MAX_FILE_BYTES {
-            return Content::TooLarge { size: bytes.len() };
+        Content::from_bytes_limited(bytes, MAX_FILE_BYTES)
+    }
+
+    /// Like [`Content::from_bytes`] with an explicit size limit (see [`max_bytes_for`]).
+    pub fn from_bytes_limited(bytes: Vec<u8>, max: usize) -> Content {
+        let kind = BinKind::sniff(&bytes);
+        if bytes.len() > max {
+            return Content::TooLarge {
+                size: bytes.len(),
+                kind,
+            };
         }
         let probe = &bytes[..bytes.len().min(8000)];
-        if probe.contains(&0) {
-            return Content::Binary { size: bytes.len() };
+        if probe.contains(&0) || matches!(kind, BinKind::Executable(_) | BinKind::Archive(_)) {
+            return Content::Binary {
+                size: bytes.len(),
+                kind,
+            };
         }
         // Invalid UTF-8 is still analyzed (lossily): refusing it would be an easy bypass.
         match String::from_utf8(bytes) {
@@ -78,6 +152,65 @@ pub struct FileChange {
 pub struct ChangeSet {
     pub meta: PrMeta,
     pub files: Vec<FileChange>,
+    /// Directories referenced as local actions (`uses: ./dir`) by any workflow or action in
+    /// the head revision. `None` when the loader could not see the whole head tree.
+    pub local_actions: Option<BTreeSet<String>>,
+    /// The repository policy as it exists in the **base** revision (never the head).
+    pub policy: Option<(String, String)>,
+    /// Unchanged manifests with install scripts (`package.json`, `composer.json`) in the
+    /// head revision, from the directories of changed files and their parents. They tell
+    /// the engine which changed files run at install time.
+    pub context_manifests: Vec<(String, String)>,
+}
+
+const CONTEXT_MANIFESTS: &[&str] = &["package.json", "composer.json"];
+
+/// Manifest paths that could wire up a changed file, excluding files already changed.
+fn context_manifest_paths(files: &[FileChange]) -> Vec<String> {
+    let changed: BTreeSet<&str> = files.iter().map(|f| f.path.as_str()).collect();
+    let mut dirs: BTreeSet<String> = BTreeSet::new();
+    for f in files {
+        let mut d = f.path.as_str();
+        while let Some((parent, _)) = d.rsplit_once('/') {
+            dirs.insert(parent.to_string());
+            d = parent;
+        }
+        dirs.insert(String::new());
+    }
+    let mut out = Vec::new();
+    for d in dirs {
+        for m in CONTEXT_MANIFESTS {
+            let p = if d.is_empty() {
+                m.to_string()
+            } else {
+                format!("{d}/{m}")
+            };
+            if !changed.contains(p.as_str()) {
+                out.push(p);
+            }
+        }
+    }
+    out
+}
+
+/// Extract `uses: ./dir` references from workflow or action YAML.
+pub fn local_action_refs(text: &str, out: &mut BTreeSet<String>) {
+    static USES: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r#"(?m)\buses\s*:\s*['"]?\./([^\s'"@#]*)"#).expect("regex")
+    });
+    for c in USES.captures_iter(text) {
+        let dir = c[1].trim_end_matches('/').to_string();
+        out.insert(dir);
+    }
+}
+
+fn is_actionish(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    let name = lower.rsplit('/').next().unwrap_or(&lower);
+    name == "action.yml"
+        || name == "action.yaml"
+        || (lower.starts_with(".github/workflows/")
+            && (name.ends_with(".yml") || name.ends_with(".yaml")))
 }
 
 /// Load a corpus fixture: `pr.json` plus `base/` and `head/` trees.
@@ -113,15 +246,45 @@ pub fn load_fixture(dir: &Path) -> Result<ChangeSet> {
             (Some(b), Some(h)) if b == h => continue,
             _ => ChangeStatus::Modified,
         };
+        let max = max_bytes_for(&rel);
         files.push(FileChange {
             path: rel,
             old_path: None,
             status,
-            base: base.map(Content::from_bytes),
-            head: head.map(Content::from_bytes),
+            base: base.map(|b| Content::from_bytes_limited(b, max)),
+            head: head.map(|b| Content::from_bytes_limited(b, max)),
         });
     }
-    Ok(ChangeSet { meta, files })
+    let mut refs = BTreeSet::new();
+    if head_root.is_dir() {
+        let mut all = BTreeSet::new();
+        walk(&head_root, &head_root, &mut all)?;
+        for rel in all.iter().filter(|p| is_actionish(p)) {
+            if let Ok(t) = std::fs::read_to_string(head_root.join(rel)) {
+                local_action_refs(&t, &mut refs);
+            }
+        }
+    }
+    let policy = crate::policy::POLICY_PATHS.iter().find_map(|p| {
+        std::fs::read_to_string(base_root.join(p))
+            .ok()
+            .map(|t| (p.to_string(), t))
+    });
+    let context_manifests = context_manifest_paths(&files)
+        .into_iter()
+        .filter_map(|p| {
+            std::fs::read_to_string(head_root.join(&p))
+                .ok()
+                .map(|t| (p, t))
+        })
+        .collect();
+    Ok(ChangeSet {
+        meta,
+        files,
+        local_actions: Some(refs),
+        policy,
+        context_manifests,
+    })
 }
 
 fn walk(root: &Path, dir: &Path, out: &mut BTreeSet<String>) -> Result<()> {
@@ -154,7 +317,7 @@ pub fn load_git(repo: &Path, base: &str, head: &str, mut meta: PrMeta) -> Result
     let merge_base = git
         .run(&["merge-base", &base_sha, &head_sha])
         .map(|s| s.trim().to_string())
-        .unwrap_or(base_sha);
+        .unwrap_or_else(|_| base_sha.clone());
 
     let raw = git.run_bytes(&[
         "diff",
@@ -225,7 +388,44 @@ pub fn load_git(repo: &Path, base: &str, head: &str, mut meta: PrMeta) -> Result
             .trim()
             .to_string();
     }
-    Ok(ChangeSet { meta, files })
+    // Every workflow and action in the head tree, to know which local actions are used.
+    let local_actions = git
+        .run_bytes(&["ls-tree", "-r", "-z", "--name-only", &head_sha])
+        .ok()
+        .map(|listing| {
+            let mut refs = BTreeSet::new();
+            for p in listing.split(|b| *b == 0).filter(|p| !p.is_empty()) {
+                let p = String::from_utf8_lossy(p);
+                if is_actionish(&p)
+                    && let Content::Text(t) = git.content(&head_sha, &p)
+                {
+                    local_action_refs(&t, &mut refs);
+                }
+            }
+            refs
+        });
+    // Policy from the base revision the PR targets (not the merge base, which can be an
+    // old commit with an older policy). The PR's own edits never apply to itself.
+    let policy = crate::policy::POLICY_PATHS.iter().find_map(|p| {
+        match git.content(&base_sha, p) {
+            Content::Text(t) => Some((p.to_string(), t)),
+            _ => None, // missing paths come back as non-text
+        }
+    });
+    let context_manifests = context_manifest_paths(&files)
+        .into_iter()
+        .filter_map(|p| match git.content(&head_sha, &p) {
+            Content::Text(t) => Some((p, t)),
+            _ => None,
+        })
+        .collect();
+    Ok(ChangeSet {
+        meta,
+        files,
+        local_actions,
+        policy,
+        context_manifests,
+    })
 }
 
 struct Git {
@@ -274,8 +474,11 @@ impl Git {
     /// are reported as binary so they are never silently skipped.
     fn content(&self, sha: &str, path: &str) -> Content {
         match self.run_bytes(&["cat-file", "blob", &format!("{sha}:{path}")]) {
-            Ok(bytes) => Content::from_bytes(bytes),
-            Err(_) => Content::Binary { size: 0 },
+            Ok(bytes) => Content::from_bytes_limited(bytes, max_bytes_for(path)),
+            Err(_) => Content::Binary {
+                size: 0,
+                kind: BinKind::Other,
+            },
         }
     }
 }

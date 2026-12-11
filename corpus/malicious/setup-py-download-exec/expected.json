@@ -1,0 +1,14 @@
+{
+  "verdict": "fail",
+  "why": "setup.py downloads code from a raw IP and exec()s it at install time.",
+  "must": [
+    {
+      "rule": "O6",
+      "min": "high"
+    },
+    {
+      "rule": "N1",
+      "min": "high"
+    }
+  ]
+}

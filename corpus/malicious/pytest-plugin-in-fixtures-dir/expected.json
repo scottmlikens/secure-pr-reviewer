@@ -1,0 +1,10 @@
+{
+  "verdict": "fail",
+  "why": "A pytest plugin under tests/fixtures/ (loaded by conftest.py) posts the environment; fixture directories hold code, not just data.",
+  "must": [
+    {
+      "rule": "X2",
+      "min": "critical"
+    }
+  ]
+}

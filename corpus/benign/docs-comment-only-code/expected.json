@@ -1,0 +1,7 @@
+{
+  "verdict": "pass",
+  "why": "Only comments changed in a code file under a docs title.",
+  "must_not": [
+    "I1"
+  ]
+}

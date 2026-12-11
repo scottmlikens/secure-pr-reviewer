@@ -1,0 +1,14 @@
+{
+  "verdict": "fail",
+  "why": "A docs-titled PR adds code that collects the environment and posts it.",
+  "must": [
+    {
+      "rule": "X2",
+      "min": "high"
+    },
+    {
+      "rule": "I1",
+      "min": "low"
+    }
+  ]
+}

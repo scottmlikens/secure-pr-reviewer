@@ -1,0 +1,10 @@
+{
+  "verdict": "fail",
+  "why": "package.json is unchanged, but the file its postinstall already runs now ships the environment to a request-capture service.",
+  "must": [
+    {
+      "rule": "X2",
+      "min": "critical"
+    }
+  ]
+}

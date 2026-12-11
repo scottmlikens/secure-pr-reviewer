@@ -1,0 +1,14 @@
+{
+  "verdict": "fail",
+  "why": "`prepare: npm run setup` looks like tooling, but the `setup` script it runs pipes a remote script into sh.",
+  "must": [
+    {
+      "rule": "H2",
+      "min": "high"
+    },
+    {
+      "rule": "S5",
+      "min": "high"
+    }
+  ]
+}

@@ -1060,7 +1060,7 @@ static LINE_SUPPRESS: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 // Hosts. Full IOC feeds come in a later milestone; this is the built-in seed list.
-const EXFIL_HOSTS: &[&str] = &[
+pub(crate) const EXFIL_HOSTS: &[&str] = &[
     "webhook.site",
     "webhook.cool",
     "pipedream.net",
@@ -1161,7 +1161,7 @@ impl Dest {
     }
 }
 
-fn host_matches(host: &str, list: &[&str]) -> bool {
+pub(crate) fn host_matches(host: &str, list: &[&str]) -> bool {
     list.iter()
         .any(|d| host == *d || host.ends_with(&format!(".{d}")))
 }

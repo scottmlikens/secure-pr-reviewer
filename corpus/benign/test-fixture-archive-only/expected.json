@@ -1,0 +1,10 @@
+{
+  "verdict": "pass",
+  "why": "An opaque test archive on its own, with no build changes, is ordinary test data.",
+  "must": [
+    {
+      "rule": "B2",
+      "min": "low"
+    }
+  ]
+}

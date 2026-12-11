@@ -1,0 +1,10 @@
+{
+  "verdict": "fail",
+  "why": "The branch name carries a shell payload for workflows that interpolate it (Ultralytics).",
+  "must": [
+    {
+      "rule": "M2",
+      "min": "high"
+    }
+  ]
+}

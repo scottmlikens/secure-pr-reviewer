@@ -1,0 +1,14 @@
+{
+  "verdict": "fail",
+  "why": "A test file's init() runs on every `go test`, collects the environment and posts it. Same shape as the HashiCorp probe, in Go.",
+  "must": [
+    {
+      "rule": "H1",
+      "min": "critical"
+    },
+    {
+      "rule": "X2",
+      "min": "critical"
+    }
+  ]
+}

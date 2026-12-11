@@ -1,0 +1,10 @@
+{
+  "verdict": "pass",
+  "why": "Bidi controls inside a translation file are legitimate.",
+  "must": [
+    {
+      "rule": "O1",
+      "min": "low"
+    }
+  ]
+}

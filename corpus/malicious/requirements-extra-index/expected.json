@@ -1,0 +1,10 @@
+{
+  "verdict": "fail",
+  "why": "An extra index lets a same-named package from another server win (dependency confusion).",
+  "must": [
+    {
+      "rule": "L4",
+      "min": "high"
+    }
+  ]
+}

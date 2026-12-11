@@ -1,0 +1,10 @@
+{
+  "verdict": "fail",
+  "why": "Bidi control characters make the admin check display differently than it executes (CVE-2021-42574).",
+  "must": [
+    {
+      "rule": "O1",
+      "min": "critical"
+    }
+  ]
+}

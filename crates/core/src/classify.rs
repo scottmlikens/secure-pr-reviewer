@@ -88,6 +88,14 @@ pub fn classify(path: &str) -> FileRole {
     if name == "action.yml" || name == "action.yaml" {
         return FileRole::Action;
     }
+    // Test data: a package.json, Makefile or agent config under fixtures/ is not something
+    // the repository runs. conftest.py under fixtures/ is the exception: pytest loads it
+    // wherever tests are collected (but not from testdata/ or corpus/ trees).
+    let data_dir = is_data_dir(&lower);
+    let fixture_dir = data_dir || dir_has("fixtures") || dir_has("__fixtures__");
+    if fixture_dir && (name != "conftest.py" || data_dir) {
+        return FileRole::Fixture;
+    }
     if is_agent_config(&lower, name) {
         return FileRole::AgentConfig;
     }
@@ -114,6 +122,8 @@ pub fn classify(path: &str) -> FileRole {
         return FileRole::BuildFile;
     }
     if dir_has("vendor")
+        || dir_has("_vendor")
+        || dir_has("vendored")
         || dir_has("third_party")
         || dir_has("third-party")
         || dir_has("node_modules")
@@ -129,13 +139,7 @@ pub fn classify(path: &str) -> FileRole {
     {
         return FileRole::Generated;
     }
-    if dir_has("testdata")
-        || dir_has("fixtures")
-        || dir_has("__fixtures__")
-        || dir_has("test-data")
-        || dir_has("__snapshots__")
-        || name.ends_with(".snap")
-    {
+    if name.ends_with(".snap") {
         return FileRole::Fixture;
     }
     if is_test(name, &dir_has) {
@@ -150,6 +154,15 @@ pub fn classify(path: &str) -> FileRole {
         return FileRole::Source;
     }
     FileRole::Other
+}
+
+/// Directories that hold sample data by convention (Go ignores `testdata/`; `corpus/` is
+/// fuzzing or detection samples). Unlike `fixtures/`, nothing in them is imported as code.
+pub fn is_data_dir(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    ["testdata", "test-data", "__snapshots__", "corpus"]
+        .iter()
+        .any(|d| lower.starts_with(&format!("{d}/")) || lower.contains(&format!("/{d}/")))
 }
 
 fn is_policy_file(lower: &str) -> bool {
@@ -435,6 +448,10 @@ mod tests {
             ("dist/index.js", FileRole::Generated),
             ("tests/files/bad-3-corrupt_lzma2.xz", FileRole::Test),
             ("internal/testdata/blob.bin", FileRole::Fixture),
+            ("corpus/malicious/x/head/package.json", FileRole::Fixture),
+            ("tests/fixtures/conftest.py", FileRole::Hook),
+            ("corpus/x/head/tests/conftest.py", FileRole::Fixture),
+            ("corpus/x/head/CLAUDE.md", FileRole::Fixture),
             ("internal/zz_probe_test.go", FileRole::Test),
             ("README.md", FileRole::Docs),
             ("docs/img/logo.png", FileRole::Docs),

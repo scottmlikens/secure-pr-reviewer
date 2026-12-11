@@ -1,0 +1,8 @@
+{
+  "verdict": "pass",
+  "why": "A version bump with a new integrity hash for the new version is normal.",
+  "must_not": [
+    "L1",
+    "L2"
+  ]
+}

@@ -1,0 +1,3 @@
+--extra-index-url https://pkgs.acme-internal.example/simple
+requests==2.32.3
+acme-utils==1.2.0

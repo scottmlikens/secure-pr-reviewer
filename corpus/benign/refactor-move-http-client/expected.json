@@ -1,0 +1,7 @@
+{
+  "verdict": "pass",
+  "why": "fetch() moves from one module to a new one; no capability is added.",
+  "must_not": [
+    "C1"
+  ]
+}

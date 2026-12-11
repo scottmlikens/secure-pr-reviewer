@@ -1,0 +1,7 @@
+{
+  "verdict": "pass",
+  "why": "init() that only registers a driver has no network, process or environment access.",
+  "must_not": [
+    "H1"
+  ]
+}

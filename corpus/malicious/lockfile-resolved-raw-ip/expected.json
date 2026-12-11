@@ -1,0 +1,10 @@
+{
+  "verdict": "fail",
+  "why": "The bumped package resolves to a tarball on a raw IP over plain http.",
+  "must": [
+    {
+      "rule": "L1",
+      "min": "high"
+    }
+  ]
+}

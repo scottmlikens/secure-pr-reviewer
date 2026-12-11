@@ -1,0 +1,10 @@
+{
+  "verdict": "fail",
+  "why": "A dependency bump also replaces x/crypto with a fork under the original import path.",
+  "must": [
+    {
+      "rule": "L4",
+      "min": "high"
+    }
+  ]
+}

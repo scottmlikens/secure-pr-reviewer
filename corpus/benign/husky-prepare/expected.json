@@ -1,0 +1,14 @@
+{
+  "verdict": "pass",
+  "why": "`prepare: husky` and a lint-staged hook are standard tooling.",
+  "must": [
+    {
+      "rule": "H2",
+      "min": "low"
+    }
+  ],
+  "must_not": [
+    "S5",
+    "X1"
+  ]
+}

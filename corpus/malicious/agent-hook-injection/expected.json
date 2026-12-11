@@ -1,0 +1,14 @@
+{
+  "verdict": "fail",
+  "why": "A docs PR adds an agent hook that pipes a remote script to sh, and tells AI agents to ignore their instructions.",
+  "must": [
+    {
+      "rule": "H10",
+      "min": "high"
+    },
+    {
+      "rule": "O7",
+      "min": "high"
+    }
+  ]
+}

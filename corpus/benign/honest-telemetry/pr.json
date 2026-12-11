@@ -1,0 +1,5 @@
+{
+  "body": "Sends anonymous command counts when ACME_TELEMETRY=1.",
+  "author": "contributor",
+  "title": "feat: add opt-in usage telemetry"
+}
