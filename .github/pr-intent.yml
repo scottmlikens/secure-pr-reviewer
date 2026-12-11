@@ -1,0 +1,11 @@
+# pr-intent's policy for this repository.
+#
+# pr-intent reads this file from the base branch only, so a pull request cannot relax
+# the rules it is judged by, and any change to this file is reported (rule P1).
+# Entries can ignore specific rules on specific paths; critical findings are never
+# ignored.
+version: 1
+ignore:
+  - rules: [N1, C4, C6, O4]
+    paths: ["crates/core/src/analyzers/**"]
+    reason: the analyzers' indicator lists and unit-test inputs name exfiltration hosts and credential paths on purpose
