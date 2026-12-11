@@ -1,0 +1,2 @@
+# Keep corpus fixtures byte-identical on every platform (CRLF would change scripts).
+* text=auto eol=lf
