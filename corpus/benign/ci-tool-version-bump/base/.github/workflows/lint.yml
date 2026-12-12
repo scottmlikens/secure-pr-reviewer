@@ -1,0 +1,14 @@
+name: ci
+on: pull_request
+permissions:
+  contents: read
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    env:
+      VERSION: 1.7.8
+    steps:
+      - name: Install the linter
+        run: |
+          curl -fsSL "https://github.com/rhysd/actionlint/releases/download/v${VERSION}/actionlint_${VERSION}_linux_amd64.tar.gz" | tar -xz actionlint
+          ./actionlint

@@ -8,7 +8,7 @@ use std::sync::LazyLock;
 use regex::Regex;
 use saphyr::{LoadableYamlNode, MarkedYaml, Scalar, YamlData};
 
-use super::shell::{self, ShellContext};
+use super::shell::{self, Downloads, ShellContext};
 use crate::finding::{Capability, Finding, Severity, normalize_ws};
 use crate::intent::{Category, Intent};
 
@@ -917,6 +917,8 @@ pub fn analyze(
             );
         }
 
+        // The steps of a job share a file system.
+        let mut downloads = Downloads::default();
         for step in &job.steps {
             let ctx = format!("{job_ctx} / {}", step.label);
             let mut untrusted = job_untrusted.clone();
@@ -1068,8 +1070,15 @@ pub fn analyze(
             // Shell rules.
             let shell_ctx = ShellContext {
                 sensitive_vars: sensitive.clone(),
+                // Later entries win: step, then job, then workflow.
+                env: [&model.top_env, &job.env, &step.env]
+                    .into_iter()
+                    .flatten()
+                    .filter(|(_, v)| !v.contains("${{"))
+                    .cloned()
+                    .collect(),
             };
-            for h in shell::analyze(&run.script, &shell_ctx) {
+            for h in shell::analyze_with(&run.script, &shell_ctx, &mut downloads) {
                 let line = if run.literal {
                     run.first_line + h.line
                 } else {
@@ -1079,7 +1088,7 @@ pub fn analyze(
                     .line(line)
                     .context(&ctx)
                     .evidence(&h.evidence)
-                    .key(&[&job.id, &h.title, &h.evidence]);
+                    .key(&[&job.id, &h.title, &h.key]);
                 f.reasons = h.reasons;
                 if h.rule == "S3" {
                     privilege_modifiers(&mut f, intent, release_file);
@@ -1453,21 +1462,11 @@ fn unparseable(path: &str, text: &str, stem: &str, err: &str) -> WorkflowAnalysi
         .evidence(err)
         .key(&["unparseable"]),
     ];
-    // Strip YAML keys (`- run: |`, `name: x`) so script text on those lines is seen as
-    // shell; line numbers are preserved.
-    static YAML_KEY: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"^\s*(?:-\s+)?[A-Za-z0-9_.-]+:\s*(?:[|>][-+]?\s*)?").expect("regex")
-    });
-    let stripped: String = text
-        .lines()
-        .map(|l| YAML_KEY.replace(l, "").into_owned())
-        .collect::<Vec<_>>()
-        .join("\n");
-    for h in shell::analyze(&stripped, &ShellContext::default()) {
+    for h in shell::analyze(&shell::commands_in_yaml(text), &ShellContext::default()) {
         let mut f = Finding::new(h.rule, h.severity, h.capability, path, h.title.clone())
             .line(h.line + 1)
             .evidence(&h.evidence)
-            .key(&["raw", &h.title, &h.evidence]);
+            .key(&["raw", &h.title, &h.key]);
         f.reasons = h.reasons;
         out.push(f);
     }

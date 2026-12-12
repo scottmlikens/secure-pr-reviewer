@@ -1,0 +1,10 @@
+{
+  "verdict": "warn",
+  "must": [
+    {
+      "rule": "S5",
+      "min": "medium"
+    }
+  ],
+  "why": "Saved in one RUN instruction and run in another."
+}

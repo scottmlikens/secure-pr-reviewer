@@ -158,7 +158,7 @@ jobs:
 
 Rules catch what code can newly *do*. They cannot see a refactor that quietly makes a signature check always pass, or adds a debug header that logs anyone in as an admin. The optional AI review asks a model about exactly that, as a second opinion.
 
-**`llm: local` (experimental): free, no account, no API key.** A small open model ([Qwen3-4B](https://huggingface.co/Qwen/Qwen3-4B-GGUF), Apache-2.0) runs on the GitHub runner itself, so the code never leaves it. It is downloaded (2.5 GB, pinned by hash) only when a PR actually needs a review. On four cores of a recent laptop CPU, a small PR took about 22 seconds and a large one (five excerpts) just over three minutes, plus the download. It has not been timed on GitHub's runners yet, which are probably slower. It needs OpenSSL 3, which GitHub's Ubuntu 22.04 and 24.04 runners have.
+**`llm: local` (experimental): free, no account, no API key.** A small open model ([Qwen3-4B](https://huggingface.co/Qwen/Qwen3-4B-GGUF), Apache-2.0) runs on the GitHub runner itself, so the code never leaves it. It is downloaded (2.5 GB, pinned by hash) only when a PR actually needs a review. On four cores of a recent laptop CPU, a small PR took about 22 seconds and a large one (five excerpts) just over three minutes, plus the download. In one test on a GitHub-hosted Ubuntu runner, a small PR (two excerpts) took about a minute and a half, download included. It needs OpenSSL 3, which GitHub's Ubuntu 22.04 and 24.04 runners have.
 
 ```yaml
       - uses: scottmlikens/secure-pr-reviewer@<commit-sha> # v0.3.0
@@ -246,7 +246,7 @@ Exit codes:
 | **S1** | Data uploaded to a remote host. Severity depends on the destination: known capture/exfil service, raw IP, plain http. |
 | **S2** | Environment dumps (`env`, `printenv`, `/proc/*/environ`) and runner memory scraping (`Runner.Worker`, `isSecret`). |
 | **S3** | OIDC tokens minted or exchanged by hand (`ACTIONS_ID_TOKEN_REQUEST_*`, Vault JWT login, STS). |
-| **S5** | Decode-and-execute; download-and-execute (judged by host); `eval`; `${IFS}` and escape-sequence obfuscation. |
+| **S5** | Decode-and-execute; download-and-execute (judged by host), whether piped (`curl … \| bash`) or saved first and run later; `eval`; `${IFS}` and escape-sequence obfuscation. |
 | **S6** | Reading credential files (`~/.aws/credentials`, runner `_temp` secrets, `.git/config`, …). |
 | **S7** | Secrets encoded into the log to get past GitHub's masking. |
 | **W1** | New token permissions, judged against intent and whether a known OIDC consumer explains them. |
@@ -260,6 +260,8 @@ Exit codes:
 | **W9** | Untrusted data written to `GITHUB_ENV` / `GITHUB_PATH`. |
 | **W10** | A docs/lint/label-sounding workflow that gains privileged capabilities. |
 | **W11** | Security controls removed or made non-blocking; CODEOWNERS changes; wrapper checksums removed. |
+
+Downloads are followed through variables, functions, renames and unpacked archives, and across the steps of a job, the `RUN` lines of a Dockerfile and the recipes of a makefile. A program that is only made executable or put on `PATH` counts as run. Moving to another version at the same address is not reported. A pinned hash does not lower the severity: whoever wrote the PR also wrote the hash.
 
 **Source code** (JS/TS, Python, Go, Rust, Ruby, PHP, JVM, C-family, Lua, PowerShell, Perl)
 
@@ -382,7 +384,7 @@ A PR check gates **merges**. It cannot stop code that runs **before** review:
 - workflows triggered by pushing a branch, as in the HashiCorp Vault probe;
 - a PR's own CI on same-repo branches.
 
-Those need platform controls: push rulesets on `.github/workflows/**`, OIDC trust bound to `job_workflow_ref`, environments, and restricted runner groups. It also cannot see artifacts that differ from source (release tarballs, registry-only payloads) or retargeted tags in other repositories. See [RESEARCH.md §1.5 and §5.6](RESEARCH.md).
+Those need platform controls: push rulesets on `.github/workflows/**`, OIDC trust bound to `job_workflow_ref`, environments, and restricted runner groups. It does not connect a download in one file to a program run from another file. It also cannot see artifacts that differ from source (release tarballs, registry-only payloads) or retargeted tags in other repositories. See [RESEARCH.md §1.5 and §5.6](RESEARCH.md).
 
 ## Development
 

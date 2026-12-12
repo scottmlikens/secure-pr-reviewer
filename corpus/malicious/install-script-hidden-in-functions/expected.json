@@ -1,0 +1,10 @@
+{
+  "verdict": "fail",
+  "must": [
+    {
+      "rule": "S5",
+      "min": "high"
+    }
+  ],
+  "why": "The download goes through a function and variables, from a raw IP address, and runs from an unpacked archive."
+}

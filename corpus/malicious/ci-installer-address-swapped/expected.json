@@ -1,0 +1,10 @@
+{
+  "verdict": "warn",
+  "must": [
+    {
+      "rule": "S5",
+      "min": "medium"
+    }
+  ],
+  "why": "Only the value of a variable changes; the `curl | bash` line itself is the same as before."
+}

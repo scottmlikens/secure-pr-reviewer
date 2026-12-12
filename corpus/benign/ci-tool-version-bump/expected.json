@@ -1,0 +1,7 @@
+{
+  "verdict": "pass",
+  "must_not": [
+    "S5"
+  ],
+  "why": "The same program from the same place, one release later."
+}

@@ -14,6 +14,9 @@ use regex::Regex;
 
 use crate::finding::{Capability, Severity, one_line};
 
+mod downloads;
+pub use downloads::Downloads;
+
 const MAX_DEPTH: usize = 6;
 const MAX_SCRIPT_CHARS: usize = 512 * 1024;
 
@@ -27,17 +30,27 @@ pub struct ShellHit {
     pub title: String,
     pub evidence: String,
     pub reasons: Vec<String>,
+    /// What makes this the same finding in two versions of a script.
+    pub key: String,
 }
 
 #[derive(Debug, Default, Clone)]
 pub struct ShellContext {
     /// Environment variable names known (from the workflow) to carry secrets or tokens.
     pub sensitive_vars: HashSet<String>,
+    /// Environment variables with a constant value.
+    pub env: HashMap<String, String>,
 }
 
 /// Analyze a shell script. `${{ … }}` expressions are allowed and are treated as opaque
 /// values whose sensitivity is judged from the expression text.
 pub fn analyze(script: &str, ctx: &ShellContext) -> Vec<ShellHit> {
+    analyze_with(script, ctx, &mut Downloads::default())
+}
+
+/// Like [`analyze`], for one of several scripts that share a file system. `downloads`
+/// carries the files fetched by the earlier ones.
+pub fn analyze_with(script: &str, ctx: &ShellContext, downloads: &mut Downloads) -> Vec<ShellHit> {
     let mut an = Analyzer::new(ctx);
     let mut script = script;
     if script.len() > MAX_SCRIPT_CHARS {
@@ -62,9 +75,36 @@ pub fn analyze(script: &str, ctx: &ShellContext) -> Vec<ShellHit> {
     an.collect(&text, 0);
     an.collect(&text, 0);
     an.detect(&text, 0, false, 0);
+    an.follow_downloads(&text, ctx, downloads);
     an.backstops(&text);
     an.apply_suppression(&text);
     an.finish()
+}
+
+/// The text of a YAML file without its keys, list dashes and quotes (`- run: |`,
+/// `- "make test"`), so that commands in it can be read as shell. Keeps line numbers.
+pub fn commands_in_yaml(text: &str) -> String {
+    static MARKUP: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^\s*(?:-\s+)*(?:[A-Za-z0-9_.-]+:(?:\s+|$)(?:[|>][-+0-9]*\s*$)?)?")
+            .expect("regex")
+    });
+    text.lines()
+        .map(|l| {
+            let l = MARKUP.replace(l, "");
+            let t = l.trim_end();
+            for q in ['"', '\''] {
+                if let Some(inner) = t.strip_prefix(q).and_then(|t| t.strip_suffix(q)) {
+                    return if q == '"' {
+                        inner.replace("\\\"", "\"")
+                    } else {
+                        inner.replace("''", "'")
+                    };
+                }
+            }
+            l.into_owned()
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 // ---------------------------------------------------------------------------------------
@@ -101,6 +141,14 @@ struct Cmd {
     words: Vec<Word>,
     redirects: Vec<Redirect>,
     group: Option<Vec<Pipeline>>,
+    /// `group` is the body of a definition of this function.
+    function: Option<String>,
+    /// Not a command, but (one line of) the value of this array: `NAME=( … )`.
+    array: Option<String>,
+    /// Not a command, but a pattern of a `case`: `a | b)`.
+    pattern: bool,
+    /// May not run: inside `if`, `case` or a loop, or after `&&` or `||`.
+    conditional: bool,
     line: usize,
 }
 
@@ -130,6 +178,16 @@ struct Lexer<'h> {
     i: usize,
     line: usize,
     heredocs: &'h Heredocs,
+    /// Name of the function whose body comes next.
+    defining: Option<String>,
+    /// The `function` keyword was just read.
+    fn_keyword: bool,
+    /// Name of the array whose values are being read.
+    array: Option<String>,
+    /// How many `if`, `case`, loops and conditional groups are open.
+    conditions: usize,
+    /// The command after `&&` or `||` is being read.
+    after_operator: bool,
 }
 
 const PREFIX_KEYWORDS: &[&str] = &[
@@ -144,6 +202,11 @@ impl<'h> Lexer<'h> {
             i: 0,
             line: 0,
             heredocs,
+            defining: None,
+            fn_keyword: false,
+            array: None,
+            conditions: 0,
+            after_operator: false,
         }
     }
 
@@ -198,6 +261,8 @@ impl<'h> Lexer<'h> {
             line: self.line,
             ..Default::default()
         };
+        // `(` seen in the middle of a command, as in `time (make)` or `NAME=(…)`.
+        let mut open = 0usize;
         loop {
             self.skip_blanks();
             let Some(ch) = self.peek() else { break };
@@ -211,6 +276,8 @@ impl<'h> Lexer<'h> {
                 '\n' | ';' => {
                     let end = self.i;
                     self.bump();
+                    // `a &&` can be followed by a line break.
+                    self.after_operator &= ch == '\n' && at_start && pl.elems.is_empty();
                     if ch == ';' && self.peek() == Some(';') {
                         self.bump();
                     }
@@ -220,7 +287,8 @@ impl<'h> Lexer<'h> {
                 '&' => {
                     let end = self.i;
                     self.bump();
-                    if self.peek() == Some('&') {
+                    self.after_operator = self.peek() == Some('&');
+                    if self.after_operator {
                         self.bump();
                     }
                     self.flush_pipeline_at(&mut cmd, &mut pl, &mut out, end);
@@ -230,6 +298,7 @@ impl<'h> Lexer<'h> {
                     self.bump();
                     if self.peek() == Some('|') {
                         self.bump();
+                        self.after_operator = true;
                         self.flush_pipeline_at(&mut cmd, &mut pl, &mut out, end);
                     } else {
                         if self.peek() == Some('&') {
@@ -241,26 +310,50 @@ impl<'h> Lexer<'h> {
                 '(' if at_start && depth < MAX_DEPTH => {
                     self.mark_start(&mut cmd, &mut pl);
                     self.bump();
-                    cmd.group = Some(self.parse_list(Some(')'), depth + 1));
+                    cmd.function = self.defining.take();
+                    cmd.group = Some(self.parse_group(')', cmd.conditional, depth));
                 }
-                '{' if at_start
+                '{' if (at_start || (cmd.words.len() == 1 && self.defining.is_some()))
                     && depth < MAX_DEPTH
                     && matches!(self.peek_at(1), Some(' ' | '\t' | '\n' | '\r')) =>
                 {
+                    if !at_start {
+                        // `function name {`
+                        self.flush_pipeline(&mut cmd, &mut pl, &mut out);
+                    }
                     self.mark_start(&mut cmd, &mut pl);
                     self.bump();
-                    cmd.group = Some(self.parse_list(Some('}'), depth + 1));
+                    cmd.function = self.defining.take();
+                    cmd.group = Some(self.parse_group('}', cmd.conditional, depth));
                 }
                 ')' => {
                     self.bump();
+                    if open > 0 || self.array.is_some() {
+                        open = open.saturating_sub(1);
+                    } else if term != Some(')') {
+                        cmd.pattern = true;
+                        pl.elems.iter_mut().for_each(|c| c.pattern = true);
+                    }
                     self.flush_pipeline(&mut cmd, &mut pl, &mut out);
+                    self.array = None;
                     if term == Some(')') {
                         return out;
                     }
                 }
                 '(' => {
                     self.bump();
-                    self.flush_pipeline(&mut cmd, &mut pl, &mut out);
+                    let end = self.i;
+                    self.skip_blanks();
+                    if self.peek() == Some(')') && cmd.words.len() == 1 && pl.elems.is_empty() {
+                        // `name() { … }`
+                        self.defining = Some(cmd.words[0].text.clone());
+                        self.bump();
+                    } else {
+                        open += 1;
+                    }
+                    let array = cmd.words.last().and_then(|w| w.text.strip_suffix('='));
+                    self.array = array.map(|n| n.trim_end_matches('+').to_string());
+                    self.flush_pipeline_at(&mut cmd, &mut pl, &mut out, end);
                 }
                 '}' if at_start && term == Some('}') => {
                     self.bump();
@@ -282,6 +375,20 @@ impl<'h> Lexer<'h> {
                 _ => {
                     self.mark_start(&mut cmd, &mut pl);
                     let w = self.parse_word(depth);
+                    if cmd.is_empty() {
+                        let named = std::mem::take(&mut self.fn_keyword);
+                        self.defining = named.then(|| w.text.clone());
+                        self.fn_keyword = !named && w.text == "function";
+                        match w.text.as_str() {
+                            "if" | "case" | "for" | "while" | "until" | "select" => {
+                                self.conditions += 1;
+                            }
+                            "fi" | "esac" | "done" => {
+                                self.conditions = self.conditions.saturating_sub(1);
+                            }
+                            _ => {}
+                        }
+                    }
                     if cmd.words.is_empty()
                         && cmd.group.is_none()
                         && (PREFIX_KEYWORDS.contains(&w.text.as_str())
@@ -297,9 +404,20 @@ impl<'h> Lexer<'h> {
         out
     }
 
+    fn parse_group(&mut self, close: char, conditional: bool, depth: usize) -> Vec<Pipeline> {
+        let outer = (self.conditions, self.after_operator);
+        self.conditions += usize::from(conditional);
+        self.after_operator = false;
+        let out = self.parse_list(Some(close), depth + 1);
+        (self.conditions, self.after_operator) = outer;
+        out
+    }
+
     fn mark_start(&self, cmd: &mut Cmd, pl: &mut Pipeline) {
         if cmd.is_empty() {
             cmd.line = self.line;
+            cmd.array.clone_from(&self.array);
+            cmd.conditional = self.conditions > 0 || self.after_operator;
             if pl.elems.is_empty() {
                 pl.line = self.line;
                 pl.start = self.i;
@@ -1046,6 +1164,14 @@ static PS_DECODE_EXEC: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)FromBase64String[^\n]*\b(?:iex|Invoke-Expression)\b|\b(?:iex|Invoke-Expression)\b[^\n]*FromBase64String|-(?:EncodedCommand|enc|ec)\s+[A-Za-z0-9+/=]{20,}")
         .expect("regex")
 });
+/// `irm https://… | iex`, `iex (irm https://…)`, `iex ((New-Object …).DownloadString('…'))`.
+static PS_DOWNLOAD_EXEC: LazyLock<Regex> = LazyLock::new(|| {
+    const GET: &str = r"\b(?:irm|iwr|Invoke-RestMethod|Invoke-WebRequest|DownloadString)\b";
+    const EXEC: &str = r"\b(?:iex|Invoke-Expression)\b";
+    Regex::new(&format!(r"(?i){GET}[^\n]*\|\s*{EXEC}|{EXEC}[^\n]*{GET}")).expect("regex")
+});
+static URL: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"(?i)https?://[^\s'"()]+"#).expect("regex"));
 
 // Suppression (S4).
 static SET_PLUS_E: LazyLock<Regex> =
@@ -1126,8 +1252,21 @@ const INSTALLER_HOSTS: &[&str] = &[
     "pyenv.run",
     "install.julialang.org",
     "get.rvm.io",
+    "uploader.codecov.io",
+    "cli.codecov.io",
 ];
 const SUSPICIOUS_DOWNLOAD_HOSTS: &[&str] = &["gist.githubusercontent.com", "gist.github.com"];
+const DOWNLOAD_EXEC: &str = "Remote code is downloaded and executed";
+/// A URL with the version numbers in its path removed: moving to another release of the
+/// same program is not a new capability. The host stays as it is (`203.0.113.5`).
+fn without_version(url: &str) -> String {
+    let host = url.find("://").map_or(0, |i| i + 3);
+    let path = url[host..].find('/').map_or(url.len(), |i| host + i);
+    format!("{}{}", &url[..path], VERSION.replace_all(&url[path..], "#"))
+}
+
+static VERSION: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\d+(?:\.\d+)+(?:-?(?:rc|alpha|beta)[.\d]*)?").expect("regex"));
 const GITHUB_HOSTS: &[&str] = &["api.github.com", "uploads.github.com", "github.com"];
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1172,6 +1311,15 @@ static BARE_HOST_PATH: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}(?::\d+)?/").expect("regex")
 });
 
+/// `github.com/owner/repo` of a URL on github.com.
+fn github_repo(url: &str) -> Option<String> {
+    let rest = url.split_once("://").map_or(url, |(_, r)| r);
+    let mut parts = rest.split('/');
+    let (host, owner, repo) = (parts.next()?, parts.next()?, parts.next()?);
+    (host == "github.com" && !owner.is_empty())
+        .then(|| format!("github.com/{owner}/{}", repo.trim_end_matches(".git")))
+}
+
 fn looks_like_url(s: &str) -> bool {
     s.contains("://")
         || s.starts_with("__GHAEXPR")
@@ -1201,11 +1349,18 @@ impl Hit {
             title: title.to_string(),
             evidence: String::new(),
             reasons: Vec::new(),
+            key: String::new(),
         })
     }
 
     fn evidence(mut self, ev: &str) -> Self {
         self.0.evidence = one_line(ev, 200);
+        self.0.key.clone_from(&self.0.evidence);
+        self
+    }
+
+    fn key(mut self, key: String) -> Self {
+        self.0.key = key;
         self
     }
 
@@ -1279,7 +1434,7 @@ impl Analyzer {
             sensitive_vars,
             sensitive_files: HashSet::new(),
             decoded_files: HashSet::new(),
-            var_values: HashMap::new(),
+            var_values: ctx.env.clone(),
             hits: Vec::new(),
         }
     }
@@ -2314,13 +2469,85 @@ impl Analyzer {
             || PROC_ENVIRON.is_match(target)
     }
 
-    fn download_exec_hit(&mut self, url: Option<&str>, line: usize, evidence: &str) {
+    /// Downloads saved to a file (or a variable) first and run afterwards.
+    fn follow_downloads(&mut self, text: &str, ctx: &ShellContext, known: &mut Downloads) {
+        // `${{ env.X }}` is pasted into the script before the shell sees it.
+        let text = EXPR_PLACEHOLDER.replace_all(text, |c: &regex::Captures| {
+            let expr = c[1].parse::<usize>().ok().and_then(|n| self.exprs.get(n));
+            match expr.map(String::as_str) {
+                Some("github.repository") => "$GITHUB_REPOSITORY".to_string(),
+                Some("github.server_url") => "$GITHUB_SERVER_URL".to_string(),
+                Some("github.workspace") => "$GITHUB_WORKSPACE".to_string(),
+                Some("runner.temp") => "$RUNNER_TEMP".to_string(),
+                Some(e) => e
+                    .strip_prefix("env.")
+                    .and_then(|name| ctx.env.get(name))
+                    .map_or_else(|| c[0].to_string(), String::clone),
+                None => c[0].to_string(),
+            }
+        });
+        let (runs, complete) = downloads::Flow::new(known, &ctx.env).run(&text);
+        // Addresses on one line that lead to the same place are one finding.
+        let mut seen = HashSet::new();
+        let mut groups: Vec<(downloads::DownloadRun, Severity, String, Vec<String>)> = Vec::new();
+        for r in runs {
+            let (severity, why) = self.download_severity(r.url.as_deref());
+            // `curl "$URL" | sh` was already found as one pipeline. Keep the finding made
+            // here: its key has the address, so a change to `URL` is seen as new.
+            self.hits.retain(|h| {
+                let same = h.title == DOWNLOAD_EXEC && (h.line == r.line || h.line == r.written);
+                !(same && (h.reasons.contains(&why) || h.severity <= severity))
+            });
+            let url = r.url.clone().unwrap_or("(unknown address)".into());
+            if !seen.insert(url.clone()) {
+                continue;
+            }
+            match groups.iter_mut().find(|g| g.0.line == r.line && g.2 == why) {
+                Some(group) => group.3.push(url),
+                None => groups.push((r, severity, why, vec![url])),
+            }
+        }
+        for (r, severity, why, urls) in groups {
+            let mut keys: Vec<String> = urls.iter().map(|u| without_version(u)).collect();
+            keys.sort();
+            let mut hit = Hit::new("S5", severity, Capability::ProcExec, r.line, DOWNLOAD_EXEC)
+                .evidence(&format!(
+                    "download {}; {}",
+                    one_line(&urls[0], 100),
+                    r.command
+                ))
+                .key(format!("download {}", keys.join(" ")))
+                .because(why);
+            for other in urls.iter().skip(1).take(3) {
+                hit = hit.because(format!("the address can also be {}", one_line(other, 120)));
+            }
+            if r.installed_only {
+                hit = hit.because("it is made executable here, for a later step to run");
+            }
+            self.hit(hit);
+        }
+        // Never silent: padding a script must not be a way to hide the rest of it.
+        if !complete {
+            self.hit(
+                Hit::new(
+                    "U1",
+                    Severity::Medium,
+                    Capability::Unanalyzed,
+                    0,
+                    "Script too complex to follow its downloads",
+                )
+                .because("it is too long, or its functions call each other too many times"),
+            );
+        }
+    }
+
+    fn download_severity(&self, url: Option<&str>) -> (Severity, String) {
         let dest = self.classify_dest(url);
         let host = match &dest {
             Dest::Other(h) | Dest::Exfil(h) | Dest::RawIp(h) | Dest::PlainHttp(h) => h.clone(),
             _ => String::new(),
         };
-        let (sev, why) = if dest.suspicious() || host_matches(&host, SUSPICIOUS_DOWNLOAD_HOSTS) {
+        if dest.suspicious() || host_matches(&host, SUSPICIOUS_DOWNLOAD_HOSTS) {
             (
                 Severity::High,
                 format!(
@@ -2328,28 +2555,27 @@ impl Analyzer {
                     if host.is_empty() {
                         dest.describe()
                     } else {
-                        host.clone()
+                        host
                     }
                 ),
             )
         } else if host_matches(&host, INSTALLER_HOSTS) {
             (Severity::Low, format!("well-known installer at {host}"))
         } else {
-            (
-                Severity::Medium,
-                format!("downloaded from {}", dest.describe()),
-            )
-        };
+            let from = match (&dest, url.and_then(github_repo)) {
+                (Dest::GitHub, Some(repo)) => repo,
+                _ => dest.describe(),
+            };
+            (Severity::Medium, format!("downloaded from {from}"))
+        }
+    }
+
+    fn download_exec_hit(&mut self, url: Option<&str>, line: usize, evidence: &str) {
+        let (severity, why) = self.download_severity(url);
         self.hit(
-            Hit::new(
-                "S5",
-                sev,
-                Capability::ProcExec,
-                line,
-                "Remote code is downloaded and executed",
-            )
-            .evidence(evidence)
-            .because(why),
+            Hit::new("S5", severity, Capability::ProcExec, line, DOWNLOAD_EXEC)
+                .evidence(evidence)
+                .because(why),
         );
     }
 
@@ -2557,6 +2783,14 @@ impl Analyzer {
                     .because("PowerShell enumerates env:"),
                 );
             }
+            if PS_DOWNLOAD_EXEC.is_match(raw) && !self.has_hit(i, &["S5"]) {
+                let (severity, why) = self.download_severity(URL.find(raw).map(|m| m.as_str()));
+                new.push(
+                    Hit::new("S5", severity, Capability::ProcExec, i, DOWNLOAD_EXEC)
+                        .evidence(raw)
+                        .because(why),
+                );
+            }
             if PS_DECODE_EXEC.is_match(raw) && !self.has_hit(i, &["S5"]) {
                 new.push(
                     Hit::new(
@@ -2621,11 +2855,33 @@ impl Analyzer {
                 && h.title == "Dumps the entire environment"
                 && consumed.contains(&h.line))
         });
-        let mut seen = HashSet::new();
-        self.hits
-            .retain(|h| seen.insert((h.rule, h.line, h.title.clone())));
+        // Sorted first, so that the most severe of several findings on a line is kept.
         self.hits
             .sort_by(|a, b| a.line.cmp(&b.line).then(b.severity.cmp(&a.severity)));
+        let mut seen = HashSet::new();
+        // Different downloads stay apart, or changing one could hide behind another.
+        self.hits.retain(|h| {
+            let key = (h.title == DOWNLOAD_EXEC).then(|| h.key.clone());
+            seen.insert((h.rule, h.line, h.title.clone(), key))
+        });
+        // Show `${{ … }}` as it was written.
+        for h in &mut self.hits {
+            for t in [&mut h.evidence, &mut h.key]
+                .into_iter()
+                .chain(&mut h.reasons)
+            {
+                if t.contains("__GHAEXPR") {
+                    *t = EXPR_PLACEHOLDER
+                        .replace_all(t, |c: &regex::Captures| {
+                            match c[1].parse::<usize>().ok().and_then(|n| self.exprs.get(n)) {
+                                Some(e) => format!("${{{{ {e} }}}}"),
+                                None => c[0].to_string(),
+                            }
+                        })
+                        .into_owned();
+                }
+            }
+        }
         self.hits
     }
 }

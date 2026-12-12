@@ -15,7 +15,7 @@ use std::sync::LazyLock;
 
 use regex::Regex;
 
-use crate::analyzers::shell::{self, EXFIL_HOSTS, ShellContext, host_matches};
+use crate::analyzers::shell::{self, Downloads, EXFIL_HOSTS, ShellContext, host_matches};
 use crate::finding::{Capability, Finding, Severity};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1727,18 +1727,19 @@ pub fn analyze(path: &str, text: &str, lang: Lang, when: When) -> Vec<Finding> {
             .next()
             .is_some()
     };
+    let mut downloads = Downloads::default();
     for (line, s) in &st.strings {
         if !near_exec(*line) || s.len() < 6 {
             continue;
         }
-        for h in shell::analyze(s, &ShellContext::default()) {
+        for h in shell::analyze_with(s, &ShellContext::default(), &mut downloads) {
             if h.severity < Severity::Medium {
                 continue;
             }
             let mut f = mk(h.rule, h.severity, h.capability, &h.title, *line)
                 .evidence(evidence(*line))
                 .because("inside a command string passed to a process API")
-                .key(&["cmd", &h.title, &h.evidence]);
+                .key(&["cmd", &h.title, &h.key]);
             f.reasons.extend(h.reasons);
             out.push(f);
         }
