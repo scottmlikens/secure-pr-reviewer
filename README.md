@@ -67,6 +67,7 @@ on:
   pull_request_target: # the default branch's copy of this workflow runs, so a PR cannot edit its own check
 permissions:
   contents: read
+  pull-requests: write # for the sticky PR comment; drop it (and set comment: false) to skip the comment
 jobs:
   pr-intent:
     runs-on: ubuntu-latest
@@ -85,7 +86,10 @@ jobs:
 |---|---|---|
 | `fail-on` | `high` | Fail the job when a finding reaches this severity: `info`, `low`, `medium`, `high` or `critical`. Lower findings still appear as annotations. |
 | `token` | `${{ github.token }}` | Token used to fetch the PR's commits and to verify the release binary. It needs `contents: read`. |
+| `comment` | `"true"` | Keep one pr-intent comment on the PR, updated on every push. It is posted when the result is WARN or FAIL, and updated (never newly posted) once a PR passes, so fixed PRs show ✅. Needs `pull-requests: write`; without it the action warns and the verdict still counts. |
 | `build-from-source` | `"false"` | `"true"` compiles pr-intent from the action's source instead of downloading the attested release binary. Slower; uses the Rust toolchain on GitHub-hosted runners. |
+
+**Outputs:** `verdict` (`pass`, `warn` or `fail`) and `max-severity` (`info` to `critical`, or `none`).
 
 The job exits 0 on pass or warn, 1 on fail, and 2 when pr-intent could not run. An error fails the check rather than letting the PR through.
 
@@ -98,6 +102,7 @@ on:
   pull_request:
 permissions:
   contents: read
+  pull-requests: write # sticky comment; on PRs from forks the token is read-only and the action only warns
 jobs:
   pr-intent:
     runs-on: ubuntu-latest
@@ -112,7 +117,8 @@ jobs:
 - It downloads the release binary matching its own version and runs it only if `gh attestation verify` proves this repository's release workflow built it from the matching tag. Otherwise it refuses to run.
 - It fetches the PR's commits as git objects. Nothing from the PR is checked out or executed, which is why it is safe under `pull_request_target`.
 - It reads the PR's title, body and branch from the event payload, never through the shell.
-- Findings appear as annotations on the changed lines and as a job summary. The job fails at `fail-on` or above.
+- Findings appear as annotations on the changed lines, in a job summary, and in one sticky PR comment. The job fails at `fail-on` or above.
+- The comment is built so a crafted PR cannot abuse it: evidence goes in code blocks, and `@mentions`, `#references` and links are defused. The action only ever edits its own earlier comment, matched by a hidden marker and by its author.
 
 **Which trigger to use:**
 - **`pull_request_target`** is the tamper-resistant choice. The workflow and the action come from the default branch, so a PR cannot change its own check.

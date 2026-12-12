@@ -50,6 +50,9 @@ enum Command {
         /// PR head branch name (checked for shell syntax).
         #[arg(long)]
         head_ref: Option<String>,
+        /// Also write a Markdown PR comment (with a marker for updating it) to this file.
+        #[arg(long, value_name = "PATH")]
+        comment_file: Option<PathBuf>,
         #[command(flatten)]
         out: OutputArgs,
     },
@@ -116,6 +119,7 @@ fn run() -> Result<ExitCode> {
             body,
             author,
             head_ref,
+            comment_file,
             out,
         } => {
             let event = match &github_event {
@@ -139,7 +143,13 @@ fn run() -> Result<ExitCode> {
                 .or_else(|| event.as_ref().map(|e| e.head_sha.clone()))
                 .unwrap_or_else(|| "HEAD".into());
             let cs = changeset::load_git(&repo, &base, &head, meta)?;
-            emit(&pr_intent_core::analyze(&cs, &options(&out)), &out)
+            let report = pr_intent_core::analyze(&cs, &options(&out));
+            if let Some(path) = &comment_file {
+                let sha = event.as_ref().map(|e| e.head_sha.as_str());
+                std::fs::write(path, github::comment(&report, &options(&out), sha))
+                    .with_context(|| format!("writing {}", path.display()))?;
+            }
+            emit(&report, &out)
         }
         Command::Fixture { dir, out } => {
             let cs = changeset::load_fixture(&dir)?;
