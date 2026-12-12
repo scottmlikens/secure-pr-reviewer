@@ -16,12 +16,27 @@ inputs:
       binary. The default workflow token is enough; it needs `contents: read`.
     required: false
     default: ${{ github.token }}
+  comment:
+    description: >-
+      Keep one pr-intent comment on the pull request, updated on every push. It is
+      posted when the result is WARN or FAIL, and updated (not posted) once it passes.
+      Needs `pull-requests: write`; without it the action warns and carries on.
+    required: false
+    default: "true"
   build-from-source:
     description: >-
       Compile pr-intent from this action's source instead of downloading the attested
       release binary. Slower; needs the Rust toolchain that GitHub-hosted runners include.
     required: false
     default: "false"
+
+outputs:
+  verdict:
+    description: pass, warn or fail.
+    value: ${{ steps.scan.outputs.verdict }}
+  max-severity:
+    description: The highest finding severity (info to critical), or none.
+    value: ${{ steps.scan.outputs.max-severity }}
 
 runs:
   using: composite
@@ -34,8 +49,10 @@ runs:
         GH_TOKEN: ${{ inputs.token }}
       run: '"$GITHUB_ACTION_PATH/action/install.sh"'
     - name: Scan the pull request
+      id: scan
       shell: bash
       env:
         PR_INTENT_FAIL_ON: ${{ inputs.fail-on }}
+        PR_INTENT_COMMENT: ${{ inputs.comment }}
         GH_TOKEN: ${{ inputs.token }}
       run: '"$GITHUB_ACTION_PATH/action/scan.sh"'

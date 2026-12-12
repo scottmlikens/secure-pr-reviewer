@@ -71,7 +71,10 @@ fn cmd_prop(s: &str) -> String {
     cmd_data(s).replace(':', "%3A").replace(',', "%2C")
 }
 
-/// Escape text for Markdown and inline HTML.
+/// Escape text for Markdown and inline HTML, and defuse GitHub's text filters: `@name`
+/// would notify a user or team, `#123` would cross-reference an issue, and bare URLs
+/// would become links. A zero-width space after the trigger character breaks each one
+/// without changing what the reader sees.
 fn md(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in report::sanitize(s).chars() {
@@ -79,16 +82,54 @@ fn md(s: &str) -> String {
             '<' => out.push_str("&lt;"),
             '>' => out.push_str("&gt;"),
             '&' => out.push_str("&amp;"),
-            '\\' | '`' | '*' | '_' | '{' | '}' | '[' | ']' | '(' | ')' | '#' | '+' | '!' | '|'
-            | '~' => {
+            '\\' | '`' | '*' | '_' | '{' | '}' | '[' | ']' | '(' | ')' | '+' | '!' | '|' | '~' => {
                 out.push('\\');
                 out.push(c);
+            }
+            '@' | '#' => {
+                out.push(c);
+                out.push('\u{200B}');
             }
             '\n' | '\r' => out.push(' '),
             c => out.push(c),
         }
     }
-    out
+    out.replace("://", ":\u{200B}//")
+        .replace("www.", "www\u{200B}.")
+}
+
+/// Inline code: nothing inside is parsed as Markdown, mentions or links.
+fn code_inline(s: &str) -> String {
+    let s = report::sanitize(s);
+    let longest = longest_backtick_run(&s);
+    let fence = "`".repeat(longest + 1);
+    let pad = if s.starts_with('`') || s.ends_with('`') {
+        " "
+    } else {
+        ""
+    };
+    format!("{fence}{pad}{s}{pad}{fence}")
+}
+
+/// A fenced code block, with a fence longer than any backtick run in the content.
+fn code_block(s: &str) -> String {
+    let s = report::sanitize(s);
+    let fence = "`".repeat((longest_backtick_run(&s) + 1).max(3));
+    format!("{fence}text\n{s}\n{fence}")
+}
+
+fn longest_backtick_run(s: &str) -> usize {
+    let mut best = 0;
+    let mut run = 0;
+    for c in s.chars() {
+        if c == '`' {
+            run += 1;
+            best = best.max(run);
+        } else {
+            run = 0;
+        }
+    }
+    best
 }
 
 /// A random token for `::stop-commands::`.
@@ -161,6 +202,20 @@ pub fn emit(r: &Report, opts: &Options) -> Result<()> {
     write!(o, "{}", report::render_text(r))?;
     writeln!(o, "::{token}::")?;
 
+    // Step outputs for workflows that want to branch on the result.
+    if let Ok(path) = std::env::var("GITHUB_OUTPUT")
+        && !path.is_empty()
+    {
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .create(true)
+            .open(&path)
+            .with_context(|| format!("opening {path}"))?;
+        let max = r.max_severity.map(Severity::as_str).unwrap_or("none");
+        writeln!(f, "verdict={}\nmax-severity={max}", r.verdict.as_str())
+            .context("writing step outputs")?;
+    }
+
     if let Ok(path) = std::env::var("GITHUB_STEP_SUMMARY")
         && !path.is_empty()
     {
@@ -185,18 +240,68 @@ fn sev_icon(s: Severity) -> &'static str {
     }
 }
 
-/// The Markdown job summary.
+/// Where the Markdown goes. The PR comment carries a marker that lets the action find
+/// and update its own comment, plus the commit it describes and a link to the run.
+pub enum Target<'a> {
+    Summary,
+    Comment { head_sha: Option<&'a str> },
+}
+
+/// Hidden first line of the sticky comment; `action/comment.sh` matches it.
+pub const COMMENT_MARKER: &str = "<!-- pr-intent:sticky";
+
+/// GitHub rejects comments over 65,536 characters.
+const MAX_COMMENT_CHARS: usize = 60_000;
+
+/// The job summary.
 pub fn summary(r: &Report, opts: &Options) -> String {
+    markdown(r, opts, &Target::Summary)
+}
+
+/// The sticky PR comment.
+pub fn comment(r: &Report, opts: &Options, head_sha: Option<&str>) -> String {
+    markdown(r, opts, &Target::Comment { head_sha })
+}
+
+/// The run that produced this report, from the runner's (trusted) environment.
+fn run_url() -> Option<String> {
+    let server = std::env::var("GITHUB_SERVER_URL").ok()?;
+    let repo = std::env::var("GITHUB_REPOSITORY").ok()?;
+    let run = std::env::var("GITHUB_RUN_ID").ok()?;
+    let ok = server.starts_with("https://")
+        && !server.contains(|c: char| c.is_whitespace() || "()<>\"'".contains(c))
+        && repo.split('/').count() == 2
+        && repo
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "-_./".contains(c))
+        && !run.is_empty()
+        && run.chars().all(|c| c.is_ascii_digit());
+    ok.then(|| format!("{server}/{repo}/actions/runs/{run}"))
+}
+
+fn markdown(r: &Report, opts: &Options, target: &Target) -> String {
+    let comment = matches!(target, Target::Comment { .. });
     let mut s = String::new();
+    if comment {
+        let _ = writeln!(s, "{COMMENT_MARKER} verdict={} -->", r.verdict.as_str());
+    }
     let verdict = match r.verdict {
         Verdict::Fail => "❌ FAIL",
         Verdict::Warn => "⚠️ WARN",
         Verdict::Pass => "✅ PASS",
     };
     let _ = writeln!(s, "## pr-intent: {verdict}\n");
+    let commit = match target {
+        Target::Comment {
+            head_sha: Some(sha),
+        } if sha.chars().all(|c| c.is_ascii_hexdigit()) => {
+            format!(" · commit `{}`", &sha[..sha.len().min(12)])
+        }
+        _ => String::new(),
+    };
     let _ = writeln!(
         s,
-        "**Claims:** `{}` · **Fails at:** {} · pr-intent {}\n",
+        "**Claims:** `{}` · **Fails at:** {} · pr-intent {}{commit}\n",
         r.intent.category.as_str(),
         opts.fail_on.as_str(),
         r.version
@@ -204,12 +309,7 @@ pub fn summary(r: &Report, opts: &Options) -> String {
     if !r.capabilities.is_empty() {
         let _ = writeln!(s, "**What this change adds**\n");
         for c in &r.capabilities {
-            let files: Vec<String> = c
-                .files
-                .iter()
-                .take(5)
-                .map(|f| format!("`{}`", md(f).replace('`', "'")))
-                .collect();
+            let files: Vec<String> = c.files.iter().take(5).map(|f| code_inline(f)).collect();
             let more = if c.files.len() > 5 {
                 format!(" and {} more", c.files.len() - 5)
             } else {
@@ -242,36 +342,57 @@ pub fn summary(r: &Report, opts: &Options) -> String {
                 Some(l) => format!("{}:{l}", f.file),
                 None => f.file.clone(),
             };
-            let _ = writeln!(
-                s,
-                "| {} | {} | {} | {} |",
+            let row = format!(
+                "| {} | {} | {} | {} |\n",
                 sev_icon(f.severity),
                 f.rule,
                 md(&f.title),
-                md(&place)
+                code_inline(&place).replace('|', "\\|")
             );
+            if comment && s.len() + row.len() > MAX_COMMENT_CHARS / 2 {
+                let _ = writeln!(s, "| | | …more findings in the job summary | |");
+                break;
+            }
+            s.push_str(&row);
         }
         let _ = writeln!(s, "\n<details><summary>Evidence and reasons</summary>\n");
-        for f in &r.findings {
-            let _ = writeln!(
-                s,
-                "**{} · {}** {}\n",
+        for (shown, f) in r.findings.iter().enumerate() {
+            let mut block = format!(
+                "**{} · {}** {}\n\n",
                 f.rule,
                 f.severity.as_str(),
                 md(&f.title)
             );
             if !f.evidence.is_empty() {
-                let _ = writeln!(s, "> {}\n", md(&f.evidence));
+                let _ = writeln!(block, "{}\n", code_block(&f.evidence));
             }
             for reason in &f.reasons {
-                let _ = writeln!(s, "- {}", md(reason));
+                let _ = writeln!(block, "- {}", md(reason));
             }
-            let _ = writeln!(s);
+            block.push('\n');
+            if comment && s.len() + block.len() > MAX_COMMENT_CHARS {
+                let _ = writeln!(
+                    s,
+                    "_{} more finding(s) are in the job summary._\n",
+                    r.findings.len() - shown
+                );
+                break;
+            }
+            s.push_str(&block);
         }
         let _ = writeln!(s, "</details>\n");
     }
     for n in &r.notes {
         let _ = writeln!(s, "_{}_\n", md(n));
+    }
+    if comment {
+        let run = run_url()
+            .map(|u| format!("[Full report]({u}) · "))
+            .unwrap_or_default();
+        let _ = writeln!(
+            s,
+            "<sub>{run}This comment is updated on every push. [What is pr-intent?](https://github.com/scottmlikens/secure-pr-reviewer)</sub>"
+        );
     }
     s
 }
@@ -291,8 +412,38 @@ mod tests {
     fn markdown_is_escaped() {
         assert_eq!(
             md("<img src=x onerror=1> [a](http://x) `c`"),
-            "&lt;img src=x onerror=1&gt; \\[a\\]\\(http://x\\) \\`c\\`"
+            "&lt;img src=x onerror=1&gt; \\[a\\]\\(http:\u{200B}//x\\) \\`c\\`"
         );
+    }
+
+    #[test]
+    fn mentions_references_and_links_are_defused() {
+        let m = md("@octocat/team fixes #12 see www.evil.example and https://x.example");
+        assert!(!m.contains("@o") && !m.contains("#1"), "{m}");
+        assert!(!m.contains("www.e") && !m.contains("https://"), "{m}");
+        assert_eq!(code_inline("a`b"), "``a`b``");
+        assert_eq!(code_block("x ``` y"), "````text\nx ``` y\n````");
+    }
+
+    #[test]
+    fn comment_has_marker_and_verdict() {
+        use pr_intent_core::changeset::{ChangeSet, PrMeta};
+        let cs = ChangeSet {
+            meta: PrMeta {
+                title: "docs: x".into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let opts = Options::default();
+        let r = pr_intent_core::analyze(&cs, &opts);
+        let c = comment(&r, &opts, Some("0123456789abcdef0123456789abcdef01234567"));
+        assert!(
+            c.starts_with("<!-- pr-intent:sticky verdict=pass -->\n"),
+            "{c}"
+        );
+        assert!(c.contains("commit `0123456789ab`"), "{c}");
+        assert!(!summary(&r, &opts).contains(COMMENT_MARKER));
     }
 
     #[test]

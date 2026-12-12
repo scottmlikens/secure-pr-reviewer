@@ -54,8 +54,22 @@ fi
 # The PR head may have been force-pushed since the event; fetch the exact commit.
 git cat-file -e "$head^{commit}" 2>/dev/null || git fetch --no-tags --quiet origin "$head"
 
+comment_file="${RUNNER_TEMP:?}/pr-intent-comment.md"
+rm -f "$comment_file"
+set +e
 pr-intent scan \
   --repo . \
   --github-event "$GITHUB_EVENT_PATH" \
   --format github \
-  --fail-on "${PR_INTENT_FAIL_ON:-high}"
+  --fail-on "${PR_INTENT_FAIL_ON:-high}" \
+  --comment-file "$comment_file"
+status=$?
+set -e
+
+# The sticky comment is a convenience: failing to post it never changes the verdict.
+if [[ ${PR_INTENT_COMMENT:-true} == true && -s $comment_file ]]; then
+  if ! "$GITHUB_ACTION_PATH/action/comment.sh" "$number" "$comment_file"; then
+    echo "::warning title=pr-intent::could not post or update the pull request comment. Give the job 'pull-requests: write', or set 'comment: false'."
+  fi
+fi
+exit "$status"
