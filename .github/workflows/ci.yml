@@ -57,11 +57,27 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      # Only our own workflows: corpus/ contains deliberately malicious fixtures.
+      # Only our own workflows and action: corpus/ contains deliberately malicious fixtures.
       - uses: zizmorcore/zizmor-action@1b4550e929643b8b26a62303c6bd64814271a4f1 # v0.9.2
         with:
-          inputs: .github/workflows/
+          inputs: .github/workflows/ action.yml
           version: 1.33.1
           online-audits: false
           advanced-security: false
           annotations: true
+
+  # Dogfood: run this repository's own action ($/ = this repository at this commit) on its
+  # pull requests, building pr-intent from source rather than downloading a release.
+  action:
+    name: pr-intent (this PR)
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: $/
+        with:
+          build-from-source: "true"

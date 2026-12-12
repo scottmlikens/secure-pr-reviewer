@@ -1,0 +1,41 @@
+name: pr-intent
+description: Fails pull requests that do more than they say, such as a "docs" change that adds a loader to CI.
+author: pr-intent contributors
+branding:
+  icon: shield
+  color: red
+
+inputs:
+  fail-on:
+    description: Fail the check when a finding reaches this severity (info, low, medium, high, critical).
+    required: false
+    default: high
+  token:
+    description: >-
+      Token used to fetch the pull request's commits and to verify the pr-intent release
+      binary. The default workflow token is enough; it needs `contents: read`.
+    required: false
+    default: ${{ github.token }}
+  build-from-source:
+    description: >-
+      Compile pr-intent from this action's source instead of downloading the attested
+      release binary. Slower; needs the Rust toolchain that GitHub-hosted runners include.
+    required: false
+    default: "false"
+
+runs:
+  using: composite
+  steps:
+    - name: Install pr-intent
+      shell: bash
+      env:
+        PR_INTENT_REPO: ${{ github.action_repository }}
+        PR_INTENT_BUILD_FROM_SOURCE: ${{ inputs.build-from-source }}
+        GH_TOKEN: ${{ inputs.token }}
+      run: '"$GITHUB_ACTION_PATH/action/install.sh"'
+    - name: Scan the pull request
+      shell: bash
+      env:
+        PR_INTENT_FAIL_ON: ${{ inputs.fail-on }}
+        GH_TOKEN: ${{ inputs.token }}
+      run: '"$GITHUB_ACTION_PATH/action/scan.sh"'

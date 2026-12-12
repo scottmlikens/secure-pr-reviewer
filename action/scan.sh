@@ -1,0 +1,61 @@
+#!/usr/bin/env bash
+# Scan the pull request that triggered this workflow.
+#
+# The PR's commits are fetched as git objects only: nothing from them is checked out or
+# executed, so this is also safe under pull_request_target. The PR title, body, author
+# and branch are read by pr-intent from the event payload file, never through the shell.
+set -euo pipefail
+
+: "${GITHUB_EVENT_PATH:?}" "${GITHUB_EVENT_NAME:?}" "${GITHUB_SERVER_URL:?}"
+case $GITHUB_EVENT_NAME in
+  pull_request | pull_request_target) ;;
+  *)
+    echo "::error title=pr-intent::pr-intent scans pull requests; run it on pull_request or pull_request_target (got $GITHUB_EVENT_NAME)"
+    exit 2
+    ;;
+esac
+if ! git rev-parse --git-dir >/dev/null 2>&1; then
+  echo "::error title=pr-intent::check out the repository first (actions/checkout)"
+  exit 2
+fi
+
+read -r number base head < <(jq -r '[.pull_request.number, .pull_request.base.sha, .pull_request.head.sha] | @tsv' "$GITHUB_EVENT_PATH")
+sha='^[0-9a-f]{40}([0-9a-f]{24})?$'
+if [[ ! $number =~ ^[0-9]+$ || ! $base =~ $sha || ! $head =~ $sha ]]; then
+  echo "::error title=pr-intent::unexpected pull request metadata in the event payload"
+  exit 2
+fi
+
+# Authenticate fetches with the token unless actions/checkout already stored credentials
+# (two Authorization headers would be rejected).
+if [[ -n ${GH_TOKEN:-} ]] && ! git config --get-all "http.$GITHUB_SERVER_URL/.extraheader" >/dev/null 2>&1; then
+  export GIT_CONFIG_COUNT=1
+  export GIT_CONFIG_KEY_0="http.$GITHUB_SERVER_URL/.extraheader"
+  GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
+  export GIT_CONFIG_VALUE_0
+fi
+
+refs=("$base" "+refs/pull/$number/head:refs/remotes/pr-intent/head")
+fetch() { git fetch --no-tags --quiet "$@" origin "${refs[@]}"; }
+has_merge_base() { git merge-base "$base" "$head" >/dev/null 2>&1; }
+
+# The comparison is against the merge base, as GitHub shows it, so enough history is
+# needed to find it. Deepen a shallow clone step by step before fetching everything.
+if [[ $(git rev-parse --is-shallow-repository) == true ]]; then
+  fetch --depth=100
+  for deepen in 400 2000; do
+    has_merge_base && break
+    fetch --deepen="$deepen"
+  done
+  has_merge_base || git fetch --no-tags --quiet --unshallow origin
+else
+  fetch
+fi
+# The PR head may have been force-pushed since the event; fetch the exact commit.
+git cat-file -e "$head^{commit}" 2>/dev/null || git fetch --no-tags --quiet origin "$head"
+
+pr-intent scan \
+  --repo . \
+  --github-event "$GITHUB_EVENT_PATH" \
+  --format github \
+  --fail-on "${PR_INTENT_FAIL_ON:-high}"
