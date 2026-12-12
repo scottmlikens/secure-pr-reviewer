@@ -54,17 +54,49 @@ fi
 # The PR head may have been force-pushed since the event; fetch the exact commit.
 git cat-file -e "$head^{commit}" 2>/dev/null || git fetch --no-tags --quiet origin "$head"
 
+# Optional AI review through an adapter (action/llm/*.sh). pr-intent itself never
+# makes network calls.
+llm_args=()
+mode=${PR_INTENT_LLM_MODE:-auto}
+case ${PR_INTENT_LLM:-none} in
+  none | "") ;;
+  local)
+    # A small CPU model: short excerpts, patient timeouts, fewer calls.
+    llm_args=(--llm-command "$GITHUB_ACTION_PATH/action/llm/local.sh" --llm-mode "$mode"
+      --llm-timeout "${PR_INTENT_LLM_TIMEOUT:-600}" --llm-max-chunks 6
+      --llm-excerpt-chars "${PR_INTENT_LLM_EXCERPT_CHARS:-8000}")
+    ;;
+  copilot | openai)
+    llm_args=(--llm-command "$GITHUB_ACTION_PATH/action/llm/$PR_INTENT_LLM.sh" --llm-mode "$mode"
+      --llm-timeout "${PR_INTENT_LLM_TIMEOUT:-120}"
+      --llm-excerpt-chars "${PR_INTENT_LLM_EXCERPT_CHARS:-24000}")
+    ;;
+  *)
+    echo "::error title=pr-intent::unknown llm '$PR_INTENT_LLM' (use none, local, copilot or openai)"
+    exit 2
+    ;;
+esac
+
 comment_file="${RUNNER_TEMP:?}/pr-intent-comment.md"
-rm -f "$comment_file"
+local_ai="$RUNNER_TEMP/pr-intent-local-ai"
+# State left by an earlier scan could name a process id that now belongs to something else.
+rm -f "$comment_file" "$local_ai/server.pid" "$local_ai/url" "$local_ai/failed"
 set +e
 pr-intent scan \
   --repo . \
   --github-event "$GITHUB_EVENT_PATH" \
   --format github \
   --fail-on "${PR_INTENT_FAIL_ON:-high}" \
-  --comment-file "$comment_file"
+  --comment-file "$comment_file" \
+  "${llm_args[@]}"
 status=$?
 set -e
+
+# The local model, if one was started, only serves this scan.
+if [[ -s $local_ai/server.pid ]]; then
+  kill "$(cat "$local_ai/server.pid")" 2>/dev/null || true
+  rm -f "$local_ai/server.pid" "$local_ai/url"
+fi
 
 # The sticky comment is a convenience: failing to post it never changes the verdict.
 if [[ ${PR_INTENT_COMMENT:-true} == true && -s $comment_file ]]; then

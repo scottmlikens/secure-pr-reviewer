@@ -621,7 +621,16 @@ allow:   []                # baseline exceptions, reviewed via CODEOWNERS
 >   - It reports through escaped annotations and a job summary.
 >   - CI dogfoods it on this repository's PRs.
 > - **CLI:** `--github-event` reads PR metadata from the event file, so a PR body larger than 128 KB cannot break argument passing and PR text never touches the shell. `--format github` added; `sanitize` now escapes line feeds.
-> - **Still to do:** the check-run API, a sticky PR comment, the `audit` subcommand, and PR-files-API ingestion.
+> - **Still to do:** the check-run API, the `audit` subcommand, and PR-files-API ingestion. The sticky PR comment shipped in v0.2.0.
+>
+> **AI review, first version (2026-12-12):** Judge A from §4.2.
+> - **What it is:** per-excerpt calls on diff hunks with head line numbers. It never sees PR text, and uses nonce-fenced untrusted input.
+> - **Output:** strict JSON parsing, with one retry and then A0 "unavailable".
+> - **Severity:** raise-only. MEDIUM alone, HIGH only when a rule finding sits on the cited lines, LOW when the citations can't be checked.
+> - **How it is called:** pr-intent runs an adapter command, so the binary stays network-free.
+>   - The Copilot CLI adapter is pinned by version and sha512 with a cooldown, and runs with no tools, no MCP, no instructions and an env holding only its token.
+>   - An OpenAI-compatible adapter covers everything else.
+> - **Not built yet:** Judge B (the consistency judge) and the response cache.
 >
 > **Week 1:**
 > - **Built:** workspace; CI with fmt, clippy, tests, cargo-deny and zizmor; diff ingestion from fixtures and local git; file classifier; intent parser; W1–W11 workflow rules; S1–S7/X1 shell rules; 19-fixture corpus.

@@ -23,6 +23,50 @@ inputs:
       Needs `pull-requests: write`; without it the action warns and carries on.
     required: false
     default: "true"
+  llm:
+    description: >-
+      Optional AI review of the changed code: `none` (default), `local` (a small open model
+      on the runner itself: no account, key or bill, and code never leaves the runner; a
+      2.5 GB download and slower answers), `copilot` (GitHub Copilot
+      through the workflow token; give the job `copilot-requests: write`), or `openai`
+      (any OpenAI-compatible API; set llm-model, llm-api-key and, if not OpenAI,
+      llm-base-url). The model never sees the PR title or description, has no tools,
+      and can only raise the result, to WARN on its own.
+    required: false
+    default: none
+  llm-model:
+    description: Model name. Optional for copilot (the CLI default is used); required for openai.
+    required: false
+    default: ""
+  llm-base-url:
+    description: Base URL of an OpenAI-compatible API (with llm openai).
+    required: false
+    default: https://api.openai.com/v1
+  llm-api-key:
+    description: API key for llm openai. Pass it from a secret.
+    required: false
+    default: ""
+  llm-mode:
+    description: >-
+      `auto` (default) reviews only PRs that touch code that runs automatically, change
+      code under a no-new-behavior claim, or already have rule findings; `always`
+      reviews every PR with code changes.
+    required: false
+    default: auto
+  llm-excerpt-chars:
+    description: >-
+      Largest code excerpt per AI review call, in characters. Default 24000, or 8000 for
+      llm local (small models with a short context).
+    required: false
+    default: ""
+  llm-timeout:
+    description: Seconds to wait for each AI review call. Default 120, or 600 for llm local.
+    required: false
+    default: ""
+  llm-max-credits:
+    description: For llm copilot, a cap on AI credits per call (passed as --max-ai-credits).
+    required: false
+    default: ""
   build-from-source:
     description: >-
       Compile pr-intent from this action's source instead of downloading the attested
@@ -48,11 +92,24 @@ runs:
         PR_INTENT_BUILD_FROM_SOURCE: ${{ inputs.build-from-source }}
         GH_TOKEN: ${{ inputs.token }}
       run: '"$GITHUB_ACTION_PATH/action/install.sh"'
+    - name: Install the Copilot CLI
+      if: inputs.llm == 'copilot'
+      shell: bash
+      run: '"$GITHUB_ACTION_PATH/action/llm/install-copilot.sh"'
     - name: Scan the pull request
       id: scan
       shell: bash
       env:
         PR_INTENT_FAIL_ON: ${{ inputs.fail-on }}
         PR_INTENT_COMMENT: ${{ inputs.comment }}
+        PR_INTENT_LLM: ${{ inputs.llm }}
+        PR_INTENT_LLM_MODE: ${{ inputs.llm-mode }}
+        PR_INTENT_LLM_MODEL: ${{ inputs.llm-model }}
+        PR_INTENT_LLM_BASE_URL: ${{ inputs.llm-base-url }}
+        PR_INTENT_LLM_API_KEY: ${{ inputs.llm-api-key }}
+        PR_INTENT_LLM_MAX_CREDITS: ${{ inputs.llm-max-credits }}
+        PR_INTENT_LLM_TIMEOUT: ${{ inputs.llm-timeout }}
+        PR_INTENT_LLM_EXCERPT_CHARS: ${{ inputs.llm-excerpt-chars }}
+        PR_INTENT_COPILOT_TOKEN: ${{ inputs.token }}
         GH_TOKEN: ${{ inputs.token }}
       run: '"$GITHUB_ACTION_PATH/action/scan.sh"'

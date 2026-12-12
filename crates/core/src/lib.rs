@@ -12,6 +12,7 @@ pub mod corpus;
 pub mod engine;
 pub mod finding;
 pub mod intent;
+pub mod llm;
 pub mod policy;
 pub mod report;
 
