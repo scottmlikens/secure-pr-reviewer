@@ -55,6 +55,11 @@ CRITICAL  S5   Decoded data is executed
 
 Add a workflow, then make its job a required status check (a branch ruleset with "Require status checks to pass").
 
+See it run in [secure-pr-reviewer/pr-intent-demo](https://github.com/secure-pr-reviewer/pr-intent-demo/pulls):
+- [a "docs" PR that adds a credential-stealing workflow](https://github.com/secure-pr-reviewer/pr-intent-demo/pull/1) fails;
+- [a "chore" PR whose `postinstall` ships `process.env`](https://github.com/secure-pr-reviewer/pr-intent-demo/pull/2) fails;
+- [a real typo fix](https://github.com/secure-pr-reviewer/pr-intent-demo/pull/3) passes.
+
 ```yaml
 # .github/workflows/pr-intent.yml
 name: pr-intent
@@ -111,7 +116,22 @@ jobs:
 
 **Which trigger to use:**
 - **`pull_request_target`** is the tamper-resistant choice. The workflow and the action come from the default branch, so a PR cannot change its own check.
-  - Public repositories may have to opt in to `pull_request_target` in their Actions settings; GitHub announced this for December 2026.
+  - **Public repositories need an Actions event policy.** Since December 2, 2026, GitHub [blocks `pull_request_target` by default](https://github.blog/changelog/2026-11-02-pull_request_target-blocked-by-default-december-2) in public repositories, and the run ends in `startup_failure`. Allow it for this one workflow only, either way:
+    - **In the UI:** Settings → Actions → Policies → new policy. Target the workflow path `.github/workflows/pr-intent.yml`, add an event rule that allows `pull_request_target`, and set it to active.
+    - **With the API:**
+
+      ```sh
+      gh api -X POST repos/OWNER/REPO/actions/policies --input - <<'JSON'
+      {
+        "name": "Allow pull_request_target for pr-intent only",
+        "enforcement": "active",
+        "conditions": { "workflow_path": { "include": [".github/workflows/pr-intent.yml"], "exclude": [] } },
+        "rules": [ { "type": "restrict_action_events", "parameters": { "allowed_events": ["pull_request_target"] } } ]
+      }
+      JSON
+      ```
+
+    Runs that failed before the policy existed cannot be re-run. Close and reopen the PR, or push to it.
   - zizmor's `dangerous-triggers` audit will flag the trigger. Here it is deliberate: the workflow never checks out PR code.
 - **`pull_request`** is simpler, but a PR can edit the workflow file and the edited copy is what runs. pr-intent reports workflow edits, but a removed or neutered check cannot report itself. Use it together with organization-required workflows or rulesets that restrict workflow edits.
 
