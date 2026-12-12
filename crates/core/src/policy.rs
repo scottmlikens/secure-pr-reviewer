@@ -66,6 +66,14 @@ pub fn glob_to_regex(glob: &str) -> Option<Regex> {
 }
 
 impl Policy {
+    /// The policy from the change set's base revision: `None` when there is none, an
+    /// error message when it does not parse (callers then apply nothing).
+    pub fn from_changeset(cs: &crate::changeset::ChangeSet) -> Option<Result<Policy, String>> {
+        cs.policy.as_ref().map(|(path, text)| {
+            Policy::parse(text).map_err(|e| format!("{path} (base branch) was not applied: {e}"))
+        })
+    }
+
     /// Parse a policy. Errors are returned as text; the caller reports them and proceeds
     /// with an empty policy (nothing ignored), which is the safe direction.
     pub fn parse(text: &str) -> Result<Policy, String> {

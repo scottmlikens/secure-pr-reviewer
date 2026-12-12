@@ -54,6 +54,20 @@ fi
 # The PR head may have been force-pushed since the event; fetch the exact commit.
 git cat-file -e "$head^{commit}" 2>/dev/null || git fetch --no-tags --quiet origin "$head"
 
+# Optional AI review through an adapter (action/llm/*.sh). pr-intent itself never
+# makes network calls.
+llm_args=()
+case ${PR_INTENT_LLM:-none} in
+  none | "") ;;
+  copilot | openai)
+    llm_args=(--llm-command "$GITHUB_ACTION_PATH/action/llm/$PR_INTENT_LLM.sh" --llm-mode "${PR_INTENT_LLM_MODE:-auto}")
+    ;;
+  *)
+    echo "::error title=pr-intent::unknown llm '$PR_INTENT_LLM' (use none, copilot or openai)"
+    exit 2
+    ;;
+esac
+
 comment_file="${RUNNER_TEMP:?}/pr-intent-comment.md"
 rm -f "$comment_file"
 set +e
@@ -62,7 +76,8 @@ pr-intent scan \
   --github-event "$GITHUB_EVENT_PATH" \
   --format github \
   --fail-on "${PR_INTENT_FAIL_ON:-high}" \
-  --comment-file "$comment_file"
+  --comment-file "$comment_file" \
+  "${llm_args[@]}"
 status=$?
 set -e
 

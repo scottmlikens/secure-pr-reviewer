@@ -582,40 +582,18 @@ pub fn analyze(cs: &ChangeSet, opts: &Options) -> Report {
         }
     }
 
-    if let Some((ppath, ptext)) = &cs.policy {
-        match Policy::parse(ptext) {
-            Ok(p) => p.apply(&mut findings),
-            Err(e) => notes.push(format!("{ppath} (base branch) was not applied: {e}")),
-        }
+    match Policy::from_changeset(cs) {
+        Some(Ok(p)) => p.apply(&mut findings),
+        Some(Err(e)) => notes.push(e),
+        None => {}
     }
 
     let capabilities = summarize(&findings);
-
-    if !opts.include_info {
-        findings.retain(|f| f.severity > Severity::Info);
-    }
-    findings.sort_by(|a, b| {
-        b.severity
-            .cmp(&a.severity)
-            .then_with(|| a.file.cmp(&b.file))
-            .then_with(|| a.line.cmp(&b.line))
-    });
-    let max_severity = findings
-        .iter()
-        .map(|f| f.severity)
-        .filter(|s| *s > Severity::Info)
-        .max();
-    let verdict = match max_severity {
-        Some(s) if s >= opts.fail_on => Verdict::Fail,
-        Some(s) if s >= opts.warn_on => Verdict::Warn,
-        _ => Verdict::Pass,
-    };
-
-    Report {
+    let mut report = Report {
         tool: "pr-intent",
         version: crate::VERSION,
-        verdict,
-        max_severity,
+        verdict: Verdict::Pass,
+        max_severity: None,
         pr: PrSummary {
             title: cs.meta.title.clone(),
             author: cs.meta.author.clone(),
@@ -625,7 +603,34 @@ pub fn analyze(cs: &ChangeSet, opts: &Options) -> Report {
         capabilities,
         findings,
         notes,
+    };
+    finalize(&mut report, opts);
+    report
+}
+
+/// Re-sort findings and recompute the verdict after findings were added to a report
+/// (for example by the optional AI review).
+pub fn finalize(report: &mut Report, opts: &Options) {
+    if !opts.include_info {
+        report.findings.retain(|f| f.severity > Severity::Info);
     }
+    report.findings.sort_by(|a, b| {
+        b.severity
+            .cmp(&a.severity)
+            .then_with(|| a.file.cmp(&b.file))
+            .then_with(|| a.line.cmp(&b.line))
+    });
+    report.max_severity = report
+        .findings
+        .iter()
+        .map(|f| f.severity)
+        .filter(|s| *s > Severity::Info)
+        .max();
+    report.verdict = match report.max_severity {
+        Some(s) if s >= opts.fail_on => Verdict::Fail,
+        Some(s) if s >= opts.warn_on => Verdict::Warn,
+        _ => Verdict::Pass,
+    };
 }
 
 /// Rules keyed by API rather than by line, for which a move between files is recognizable.

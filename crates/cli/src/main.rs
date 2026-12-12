@@ -7,6 +7,7 @@ use pr_intent_core::changeset::{self, PrMeta};
 use pr_intent_core::finding::Severity;
 use pr_intent_core::{Options, Report, Verdict, corpus, report};
 
+mod ai;
 mod github;
 
 /// Exit codes: 0 = pass/warn, 1 = fail (findings at or above --fail-on), 2 = error.
@@ -54,11 +55,15 @@ enum Command {
         #[arg(long, value_name = "PATH")]
         comment_file: Option<PathBuf>,
         #[command(flatten)]
+        llm: ai::Args,
+        #[command(flatten)]
         out: OutputArgs,
     },
     /// Scan a corpus fixture directory (pr.json + base/ + head/).
     Fixture {
         dir: PathBuf,
+        #[command(flatten)]
+        llm: ai::Args,
         #[command(flatten)]
         out: OutputArgs,
     },
@@ -120,6 +125,7 @@ fn run() -> Result<ExitCode> {
             author,
             head_ref,
             comment_file,
+            llm,
             out,
         } => {
             let event = match &github_event {
@@ -143,7 +149,8 @@ fn run() -> Result<ExitCode> {
                 .or_else(|| event.as_ref().map(|e| e.head_sha.clone()))
                 .unwrap_or_else(|| "HEAD".into());
             let cs = changeset::load_git(&repo, &base, &head, meta)?;
-            let report = pr_intent_core::analyze(&cs, &options(&out));
+            let mut report = pr_intent_core::analyze(&cs, &options(&out));
+            ai::review(&cs, &mut report, &options(&out), &llm)?;
             if let Some(path) = &comment_file {
                 let sha = event.as_ref().map(|e| e.head_sha.as_str());
                 std::fs::write(path, github::comment(&report, &options(&out), sha))
@@ -151,9 +158,11 @@ fn run() -> Result<ExitCode> {
             }
             emit(&report, &out)
         }
-        Command::Fixture { dir, out } => {
+        Command::Fixture { dir, llm, out } => {
             let cs = changeset::load_fixture(&dir)?;
-            emit(&pr_intent_core::analyze(&cs, &options(&out)), &out)
+            let mut report = pr_intent_core::analyze(&cs, &options(&out));
+            ai::review(&cs, &mut report, &options(&out), &llm)?;
+            emit(&report, &out)
         }
         Command::Corpus { dir, verbose } => run_corpus(&dir, verbose),
     }
