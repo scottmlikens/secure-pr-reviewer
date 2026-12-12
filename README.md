@@ -74,6 +74,35 @@ jobs:
           fail-on: high # info, low, medium, high (default) or critical
 ```
 
+**Inputs:**
+
+| Input | Default | Meaning |
+|---|---|---|
+| `fail-on` | `high` | Fail the job when a finding reaches this severity: `info`, `low`, `medium`, `high` or `critical`. Lower findings still appear as annotations. |
+| `token` | `${{ github.token }}` | Token used to fetch the PR's commits and to verify the release binary. It needs `contents: read`. |
+| `build-from-source` | `"false"` | `"true"` compiles pr-intent from the action's source instead of downloading the attested release binary. Slower; uses the Rust toolchain on GitHub-hosted runners. |
+
+The job exits 0 on pass or warn, 1 on fail, and 2 when pr-intent could not run. An error fails the check rather than letting the PR through.
+
+**With `pull_request` instead.** This is simpler, but read "Which trigger to use" below first:
+
+```yaml
+# .github/workflows/pr-intent.yml
+name: pr-intent
+on:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  pr-intent:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: scottmlikens/secure-pr-reviewer@<commit-sha> # v0.1.0
+```
+
 **What the action does:**
 - It downloads the release binary matching its own version and runs it only if `gh attestation verify` proves this repository's release workflow built it from the matching tag. Otherwise it refuses to run.
 - It fetches the PR's commits as git objects. Nothing from the PR is checked out or executed, which is why it is safe under `pull_request_target`.
