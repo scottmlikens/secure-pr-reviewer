@@ -224,7 +224,7 @@ fn lifecycle_shell(
         .line(line)
         .evidence(&h.evidence)
         .because(via.clone())
-        .key(&["lifecycle-sh", script, &h.title, &h.evidence]);
+        .key(&["lifecycle-sh", script, &h.title, &h.key]);
         f.reasons.extend(h.reasons);
         f.when = Some("install");
         out.findings.push(f);

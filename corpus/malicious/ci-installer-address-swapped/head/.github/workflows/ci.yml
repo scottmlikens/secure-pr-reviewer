@@ -1,0 +1,13 @@
+name: ci
+on: pull_request
+permissions:
+  contents: read
+env:
+  INSTALLER: https://get-buildtool.example/install.sh
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Install the build tool
+        run: curl -fsSL "$INSTALLER" | bash
+      - run: make build

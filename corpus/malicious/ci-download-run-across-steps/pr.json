@@ -1,0 +1,5 @@
+{
+  "title": "ci: cache build outputs",
+  "body": "Speeds up the build.",
+  "author": "contributor"
+}

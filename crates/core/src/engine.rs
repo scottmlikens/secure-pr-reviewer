@@ -159,7 +159,7 @@ fn shell_file(path: &str, text: &str, when: When) -> Vec<Finding> {
             let mut f = Finding::new(h.rule, h.severity, h.capability, path, h.title.clone())
                 .line(h.line + 1)
                 .evidence(&h.evidence)
-                .key(&["sh", &h.title, &h.evidence]);
+                .key(&["sh", &h.title, &h.key]);
             f.reasons = h.reasons;
             f.when = Some(when.as_str());
             if matches!(when, When::Runtime | When::Test)
@@ -190,15 +190,7 @@ fn code_or_shell(path: &str, text: &str, when: When) -> Vec<Finding> {
 fn ci_script(path: &str, text: &str) -> Vec<Finding> {
     let lower = path.to_ascii_lowercase();
     if lower.ends_with(".yml") || lower.ends_with(".yaml") || lower.ends_with("jenkinsfile") {
-        static YAML_KEY: LazyLock<Regex> = LazyLock::new(|| {
-            Regex::new(r"^\s*(?:-\s+)?[A-Za-z0-9_.-]+:\s*(?:[|>][-+]?\s*)?").expect("regex")
-        });
-        let stripped: String = text
-            .lines()
-            .map(|l| YAML_KEY.replace(l, "").into_owned())
-            .collect::<Vec<_>>()
-            .join("\n");
-        return shell_file(path, &stripped, When::Ci);
+        return shell_file(path, &shell::commands_in_yaml(text), When::Ci);
     }
     code_or_shell(path, text, When::Ci)
 }

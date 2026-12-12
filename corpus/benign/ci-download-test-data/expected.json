@@ -1,0 +1,7 @@
+{
+  "verdict": "pass",
+  "must_not": [
+    "S5"
+  ],
+  "why": "Downloaded files are read by the project's own code, not run."
+}

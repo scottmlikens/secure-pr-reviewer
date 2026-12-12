@@ -210,7 +210,7 @@ Severity scale: I = info, L = low, M = medium, H = high, C = critical.
 | S2 | `env`, `printenv`, `export -p`, `/proc/*/environ`, `/proc/<pid>/mem`, `gh auth token` | H | Low | **S2 piped into S1 = C** |
 | S3 | `ACTIONS_ID_TOKEN_REQUEST_*`, `getIDToken`, `vault … login`, `assume-role-with-web-identity` | H | Med | ↓M in deploy files when the title says deploy |
 | S4 | Muted failures: `; true`, `\|\| true`, `set +e`, `>/dev/null 2>&1`, `curl -k` | L | High alone | +1 severity step when next to S1–S3 or S5 |
-| S5 | `base64 -d \| sh/python`, `curl \| bash`, `eval "$(…)"`, `${IFS}` | H | Low | **C** in CI or hooks |
+| S5 | `base64 -d \| sh/python`, `curl \| bash`, `curl -o x; bash x`, `eval "$(…)"`, `${IFS}` | H | Low | **C** in CI or hooks |
 | S6 | Reads of `$RUNNER_TEMP`/`_temp/*`, `~/.aws`, `~/.docker/config.json`, `~/.npmrc`, `~/.kube`, `~/.ssh` | H | Low | |
 | S7 | Env or secrets base64/hex-encoded into logs or artifacts | H | Low | tj-actions and HashiCorp both used this |
 

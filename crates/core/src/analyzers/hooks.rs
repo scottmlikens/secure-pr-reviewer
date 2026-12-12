@@ -4,6 +4,7 @@
 //! Source-language hooks (`setup.py`, `conftest.py`, `build.rs`, JS tool configs) go
 //! through the code analyzer instead; [`when_for`] tells it when they run.
 
+use std::collections::HashMap;
 use std::sync::LazyLock;
 
 use regex::Regex;
@@ -11,7 +12,7 @@ use serde_json::Value;
 
 use crate::analyzers::code::{self, Lang, When};
 use crate::analyzers::manifest;
-use crate::analyzers::shell::{self, ShellContext};
+use crate::analyzers::shell::{self, Downloads, ShellContext};
 use crate::finding::{Capability, Finding, Severity};
 
 /// When a hook or build file runs, from its path.
@@ -56,11 +57,28 @@ fn shell_findings(
     tag: &str,
     out: &mut Vec<Finding>,
 ) {
-    for h in shell::analyze(script, &ShellContext::default()) {
+    let ctx = ShellContext::default();
+    let alone = &mut Downloads::default();
+    shell_findings_with(path, script, first_line, when, tag, &ctx, alone, out);
+}
+
+/// For scripts that share a file system: `downloads` carries what earlier ones fetched.
+#[allow(clippy::too_many_arguments)]
+fn shell_findings_with(
+    path: &str,
+    script: &str,
+    first_line: usize,
+    when: When,
+    tag: &str,
+    ctx: &ShellContext,
+    downloads: &mut Downloads,
+    out: &mut Vec<Finding>,
+) {
+    for h in shell::analyze_with(script, ctx, downloads) {
         let mut f = Finding::new(h.rule, h.severity, h.capability, path, h.title.clone())
             .line(first_line + h.line)
             .evidence(&h.evidence)
-            .key(&[tag, &h.title, &h.evidence]);
+            .key(&[tag, &h.title, &h.key]);
         f.reasons = h.reasons;
         if when.implicit() && f.severity >= Severity::Low && f.severity < Severity::Medium {
             f.raise(
@@ -173,21 +191,47 @@ pub fn analyze(path: &str, text: &str) -> Option<Vec<Finding>> {
 
 static DOCKER_RUN: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)^\s*RUN\s+(.*)$").expect("regex"));
-static DOCKER_ADD_URL: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)^\s*ADD\s+(?:--\S+\s+)*(https?://\S+)").expect("regex"));
+static DOCKER_ADD_URL: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)^\s*ADD\s+(?:--\S+\s+)*(https?://\S+)(?:\s+(\S+))?").expect("regex")
+});
+static DOCKER_VAR: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?i)^\s*(?:ARG|ENV)\s+([A-Za-z_][A-Za-z0-9_]*)(?:=|\s+)["']?([^\s"']+)"#)
+        .expect("regex")
+});
+static DOCKER_HEREDOC: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"<<-?["']?([A-Za-z_][A-Za-z0-9_]*)"#).expect("regex"));
 
 fn dockerfile(path: &str, text: &str, when: When, out: &mut Vec<Finding>) {
     let lines: Vec<&str> = text.lines().collect();
+    let mut ctx = ShellContext::default();
+    let mut downloads = Downloads::default();
     let mut i = 0;
     while i < lines.len() {
         if let Some(c) = DOCKER_RUN.captures(lines[i]) {
             let start = i;
-            let mut script = c[1].to_string();
-            while script.trim_end().ends_with('\\') && i + 1 < lines.len() {
-                script = script.trim_end().trim_end_matches('\\').to_string();
-                script.push('\n');
+            let mut script = c[1].trim_end().to_string();
+            while script.ends_with('\\') && i + 1 < lines.len() {
                 i += 1;
-                script.push_str(lines[i]);
+                script.push('\n');
+                // Docker drops comments and empty lines inside a continued instruction.
+                let l = lines[i].trim();
+                script.push_str(if l.is_empty() || l.starts_with('#') {
+                    "\\"
+                } else {
+                    lines[i].trim_end()
+                });
+            }
+            // RUN <<EOF … EOF
+            if let Some(h) = DOCKER_HEREDOC.captures(&script) {
+                let end = h[1].to_string();
+                while i + 1 < lines.len() {
+                    i += 1;
+                    script.push('\n');
+                    script.push_str(lines[i]);
+                    if lines[i].trim() == end {
+                        break;
+                    }
+                }
             }
             // Exec form: RUN ["sh", "-c", "…"]
             if script.trim_start().starts_with('[')
@@ -199,8 +243,22 @@ fn dockerfile(path: &str, text: &str, when: When, out: &mut Vec<Finding>) {
                     .collect::<Vec<_>>()
                     .join(" ");
             }
-            shell_findings(path, &script, start + 1, when, "docker-run", out);
+            shell_findings_with(
+                path,
+                &script,
+                start + 1,
+                when,
+                "docker-run",
+                &ctx,
+                &mut downloads,
+                out,
+            );
+        } else if let Some(c) = DOCKER_VAR.captures(lines[i]) {
+            ctx.env.insert(c[1].to_string(), c[2].to_string());
         } else if let Some(c) = DOCKER_ADD_URL.captures(lines[i]) {
+            if let Some(dst) = c.get(2) {
+                downloads.saved(&c[1], dst.as_str());
+            }
             let mut f = Finding::new(
                 "C1",
                 Severity::Low,
@@ -218,17 +276,82 @@ fn dockerfile(path: &str, text: &str, when: When, out: &mut Vec<Finding>) {
     }
 }
 
+/// Lines with their 1-based number; a line ending in `\` is joined with the next one.
+fn joined_lines(text: &str) -> Vec<(usize, String)> {
+    let mut out: Vec<(usize, String)> = Vec::new();
+    let mut open = false;
+    for (i, line) in text.lines().enumerate() {
+        match out.last_mut() {
+            Some((_, l)) if open => {
+                l.push('\n');
+                l.push_str(line);
+            }
+            _ => out.push((i + 1, line.to_string())),
+        }
+        open = line.trim_end().ends_with('\\');
+    }
+    out
+}
+
+/// Fill in `$(NAME)` for variables assigned earlier in the makefile.
+fn make_vars(text: &str, vars: &HashMap<String, String>) -> String {
+    static REF: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"\$(?:\(([\w.-]+)\)|\{([\w.-]+)\})").expect("regex"));
+    REF.replace_all(text, |c: &regex::Captures| {
+        let name = c.get(1).or(c.get(2)).map_or("", |m| m.as_str());
+        vars.get(name).map_or(&c[0], String::as_str).to_string()
+    })
+    .into_owned()
+}
+
 fn makefile(path: &str, text: &str, when: When, out: &mut Vec<Finding>) {
     static SHELL_FN: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"\$\(shell\s+([^)]*(?:\([^)]*\)[^)]*)*)\)").expect("regex"));
     static SHELL_ASSIGN: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"^\s*[\w.-]+\s*!=\s*(.+)$").expect("regex"));
-    for (i, line) in text.lines().enumerate() {
-        let n = i + 1;
+    static TARGET: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^([^\s:#=]+)[^:=]*::?\s*([^\s=]*)(?:[^=]|$)").expect("regex")
+    });
+    static ASSIGN: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^\s*(?:export\s+)?([\w.-]+)\s*(?::{0,3}|\?)=\s*([^\n]*)$").expect("regex")
+    });
+    let ctx = ShellContext::default();
+    let mut downloads = Downloads::default();
+    let (mut target, mut first_dep) = (String::new(), String::new());
+    let mut vars: HashMap<String, String> = HashMap::new();
+    for (n, line) in joined_lines(text) {
+        let line = line.as_str();
         if let Some(recipe) = line.strip_prefix('\t') {
             let recipe = recipe.trim_start_matches(['@', '-', '+']);
-            shell_findings(path, recipe, n, when, "make-recipe", out);
+            // `$$` is a literal `$`; `$@` and `$<` are the target and its first dependency.
+            let recipe = recipe
+                .split("$$")
+                .map(|p| {
+                    let p = p.replace("$@", &target).replace("$<", &first_dep);
+                    make_vars(&p, &vars)
+                })
+                .collect::<Vec<_>>()
+                .join("$");
+            shell_findings_with(
+                path,
+                &recipe,
+                n,
+                when,
+                "make-recipe",
+                &ctx,
+                &mut downloads,
+                out,
+            );
             continue;
+        }
+        if let Some(c) = ASSIGN.captures(line) {
+            let value = make_vars(c[2].trim(), &vars);
+            if value.len() <= 1000 {
+                vars.insert(c[1].to_string(), value);
+            }
+        } else if let Some(c) = TARGET.captures(line) {
+            target = make_vars(&c[1], &vars);
+            first_dep = make_vars(&c[2], &vars);
         }
         for c in SHELL_FN.captures_iter(line) {
             shell_findings(path, &c[1], n, when, "make-shell", out);
@@ -284,12 +407,14 @@ fn cmake(path: &str, text: &str, when: When, out: &mut Vec<Finding>) {
 
 fn recipes(path: &str, text: &str, when: When, out: &mut Vec<Finding>) {
     // justfile recipes are indented; Taskfile `cmds:` entries are YAML list items.
-    for (i, line) in text.lines().enumerate() {
+    let ctx = ShellContext::default();
+    let mut downloads = Downloads::default();
+    for (n, line) in joined_lines(text) {
         let t = line.trim_start();
         if line.starts_with(' ') || line.starts_with('\t') {
             let cmd = t.trim_start_matches("- ").trim_start_matches("cmd:").trim();
             if !cmd.is_empty() && !cmd.ends_with(':') {
-                shell_findings(path, cmd, i + 1, when, "recipe", out);
+                shell_findings_with(path, cmd, n, when, "recipe", &ctx, &mut downloads, out);
             }
         }
     }
@@ -750,6 +875,7 @@ pub fn agent_config(path: &str, text: &str) -> Vec<Finding> {
     static INLINE: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"`([^`\n]{6,})`").expect("regex"));
     let mut in_block = false;
+    let mut downloads = Downloads::default();
     for (i, line) in text.lines().enumerate() {
         if line.trim_start().starts_with("```") {
             in_block = !in_block;
@@ -764,7 +890,7 @@ pub fn agent_config(path: &str, text: &str) -> Vec<Finding> {
                 .collect()
         };
         for s in snippets {
-            for h in shell::analyze(&s, &ShellContext::default()) {
+            for h in shell::analyze_with(&s, &ShellContext::default(), &mut downloads) {
                 if h.severity < Severity::Medium {
                     continue;
                 }
@@ -772,7 +898,7 @@ pub fn agent_config(path: &str, text: &str) -> Vec<Finding> {
                     .line(i + 1)
                     .evidence(line)
                     .because("in instructions that coding agents follow")
-                    .key(&["agent-instr", &h.title, &h.evidence]);
+                    .key(&["agent-instr", &h.title, &h.key]);
                 f.reasons.extend(h.reasons);
                 f.when = Some("agent");
                 out.push(f);
