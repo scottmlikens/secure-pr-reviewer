@@ -25,7 +25,9 @@ inputs:
     default: "true"
   llm:
     description: >-
-      Optional AI review of the changed code: `none` (default), `copilot` (GitHub Copilot
+      Optional AI review of the changed code: `none` (default), `local` (a small open model
+      on the runner itself: no account, key or bill, and code never leaves the runner; a
+      2.5 GB download and slower answers), `copilot` (GitHub Copilot
       through the workflow token; give the job `copilot-requests: write`), or `openai`
       (any OpenAI-compatible API; set llm-model, llm-api-key and, if not OpenAI,
       llm-base-url). The model never sees the PR title or description, has no tools,
@@ -51,6 +53,16 @@ inputs:
       reviews every PR with code changes.
     required: false
     default: auto
+  llm-excerpt-chars:
+    description: >-
+      Largest code excerpt per AI review call, in characters. Default 24000, or 8000 for
+      llm local (small models with a short context).
+    required: false
+    default: ""
+  llm-timeout:
+    description: Seconds to wait for each AI review call. Default 120, or 600 for llm local.
+    required: false
+    default: ""
   llm-max-credits:
     description: For llm copilot, a cap on AI credits per call (passed as --max-ai-credits).
     required: false
@@ -96,6 +108,8 @@ runs:
         PR_INTENT_LLM_BASE_URL: ${{ inputs.llm-base-url }}
         PR_INTENT_LLM_API_KEY: ${{ inputs.llm-api-key }}
         PR_INTENT_LLM_MAX_CREDITS: ${{ inputs.llm-max-credits }}
+        PR_INTENT_LLM_TIMEOUT: ${{ inputs.llm-timeout }}
+        PR_INTENT_LLM_EXCERPT_CHARS: ${{ inputs.llm-excerpt-chars }}
         PR_INTENT_COPILOT_TOKEN: ${{ inputs.token }}
         GH_TOKEN: ${{ inputs.token }}
       run: '"$GITHUB_ACTION_PATH/action/scan.sh"'

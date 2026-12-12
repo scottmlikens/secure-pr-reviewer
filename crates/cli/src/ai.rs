@@ -35,6 +35,10 @@ pub struct Args {
     /// At most this many excerpts per PR (highest-risk files first).
     #[arg(long, default_value_t = 8)]
     pub llm_max_chunks: usize,
+    /// Largest excerpt sent in one call, in characters. Small local models with a 4k-token
+    /// context need about 8000.
+    #[arg(long, default_value_t = llm::MAX_CHUNK_CHARS)]
+    pub llm_excerpt_chars: usize,
     /// Seconds to wait for each adapter call.
     #[arg(long, default_value_t = 120)]
     pub llm_timeout: u64,
@@ -57,7 +61,7 @@ pub fn review(cs: &ChangeSet, report: &mut Report, opts: &Options, args: &Args) 
             return Ok(());
         }
     };
-    let (chunks, total) = llm::plan(cs, report, args.llm_max_chunks);
+    let (chunks, total) = llm::plan(cs, report, args.llm_max_chunks, args.llm_excerpt_chars);
     if chunks.is_empty() {
         report
             .notes

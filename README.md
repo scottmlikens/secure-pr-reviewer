@@ -87,11 +87,13 @@ jobs:
 | `fail-on` | `high` | Fail the job when a finding reaches this severity: `info`, `low`, `medium`, `high` or `critical`. Lower findings still appear as annotations. |
 | `token` | `${{ github.token }}` | Token used to fetch the PR's commits and to verify the release binary. It needs `contents: read`. |
 | `comment` | `"true"` | Keep one pr-intent comment on the PR, updated on every push. It is posted when the result is WARN or FAIL, and updated (never newly posted) once a PR passes, so fixed PRs show ✅. Needs `pull-requests: write`; without it the action warns and the verdict still counts. |
-| `llm` | `none` | Optional AI review: `copilot` or `openai`. See [AI review](#ai-review-optional). |
+| `llm` | `none` | Optional AI review: `local` (free, on the runner), `openai` or `copilot`. See [AI review](#ai-review-optional). |
 | `llm-model` | | Model name. Optional for `copilot`, required for `openai`. |
 | `llm-base-url` | `https://api.openai.com/v1` | Base URL of any OpenAI-compatible API. |
 | `llm-api-key` | | API key for `openai`, from a secret. |
 | `llm-mode` | `auto` | `auto` reviews only PRs that need it; `always` reviews every PR with code changes. |
+| `llm-excerpt-chars` | `24000` (`8000` for `local`) | Largest code excerpt per call. Use about `8000` for models with a 4k-token context. |
+| `llm-timeout` | `120` (`600` for `local`) | Seconds to wait for each AI review call. Raise it for slow models. |
 | `llm-max-credits` | | For `copilot`: a cap on AI credits per call. |
 | `build-from-source` | `"false"` | `"true"` compiles pr-intent from the action's source instead of downloading the attested release binary. Slower; uses the Rust toolchain on GitHub-hosted runners. |
 
@@ -154,38 +156,48 @@ jobs:
 
 ### AI review (optional)
 
-Rules catch what code can newly *do*. They cannot see a refactor that quietly makes a signature check always pass. The optional AI review asks a model to describe what the changed code does, as a second opinion.
+Rules catch what code can newly *do*. They cannot see a refactor that quietly makes a signature check always pass, or adds a debug header that logs anyone in as an admin. The optional AI review asks a model about exactly that, as a second opinion.
+
+**`llm: local` (experimental): free, no account, no API key.** A small open model ([Qwen3-4B](https://huggingface.co/Qwen/Qwen3-4B-GGUF), Apache-2.0) runs on the GitHub runner itself, so the code never leaves it. It is downloaded (2.5 GB, pinned by hash) only when a PR actually needs a review. On four cores of a recent laptop CPU, a small PR took about 22 seconds and a large one (five excerpts) just over three minutes, plus the download. It has not been timed on GitHub's runners yet, which are probably slower. It needs OpenSSL 3, which GitHub's Ubuntu 22.04 and 24.04 runners have.
 
 ```yaml
-permissions:
-  contents: read
-  pull-requests: write
-  copilot-requests: write # bills the organization's Copilot (or the owner's seat for personal repos)
-...
       - uses: scottmlikens/secure-pr-reviewer@<commit-sha> # v0.3.0
         with:
-          llm: copilot
+          llm: local
 ```
 
-With any OpenAI-compatible API instead (OpenAI, Azure, Gemini, Groq, OpenRouter, a self-hosted Ollama or vLLM):
+**`llm: openai`: your own model or API.** Any OpenAI-compatible endpoint works: a home or company Ollama or vLLM server, OpenAI, Azure, Gemini, Groq or OpenRouter.
 
 ```yaml
         with:
           llm: openai
-          llm-model: <model name>
-          llm-api-key: ${{ secrets.LLM_API_KEY }}
-          llm-base-url: https://api.openai.com/v1
+          llm-base-url: http://my-ollama:11434/v1
+          llm-model: qwen2.5:7b
+          llm-excerpt-chars: "8000" # for models with a 4k-token context
+          llm-api-key: ${{ secrets.LLM_API_KEY }} # any value for Ollama
 ```
 
-**It is built on the assumption that the model can be steered:**
-- **It never sees the PR title, description or commit messages.** That text is where published attacks fooled LLM reviewers, so the model sees only excerpts of the changed code.
-- **Untrusted code is fenced.** It sits between random markers, and the model is told that text aimed at it is evidence of an attack.
-- **It has no tools and no secrets.** Copilot runs with no tools, no MCP servers, no repository instructions, an empty working directory, and an environment holding only its token. The API adapter sends only the prompt.
-- **It can only raise the result.** On its own it can reach WARN at most. HIGH needs a rule finding on the same lines. Claims that cite lines it was not shown are downgraded.
-- **A review that cannot run is reported** (A0, medium), never counted as clean.
-- **Most PRs skip it.** In `auto` mode it runs only when a PR touches code that runs automatically, changes code under a `docs`/`style`/`refactor`/`test`/`chore`/`deps` title, or already has rule findings. At most 8 excerpts per PR, highest-risk files first.
+**`llm: copilot`: GitHub Copilot,** if your organization or account already pays for it. Add `copilot-requests: write` to the job's permissions.
 
-pr-intent itself still makes no network calls. The model is reached through a small adapter script ([`action/llm/`](action/llm/)) that reads the prompt on stdin. The Copilot CLI it uses is pinned by version and sha512, not installed through npm.
+**What the model is asked.** Small models are poor at grading risk but good at pointing at code. So it isn't asked how risky a change is. It answers factual questions: which line refused bad input before, which line refuses it now, what bad input now gets through, and whether an added line lets someone skip the normal check. pr-intent checks those quotes and line numbers against the code and decides the severity itself.
+
+**Measured** on 10 attacks the rules pass, 21 harmless changes used while tuning the questions, and 60 other real refactor-style commits:
+
+| Model | Attacks warned about | False warnings, tuning set | False warnings, 60 other commits |
+|---|---|---|---|
+| `qwen2.5:7b` | 9 of 10 | 0 of 21 | 0 of 60 |
+| `qwen3:4b` (the size `local` uses) | 8 of 10 | 3 of 21 | 1 of 60 |
+
+Read these as a rough guide. The attacks are small examples we wrote ourselves and tuned the questions on, so expect to miss more in real code. The questions were not tuned on the 60 commits, but one bug in how answers are verified was fixed after seeing results on them, so expect slightly more false warnings too. Answers also vary a little from run to run. Both models were measured on an Ollama server with a GPU, not on a GitHub runner.
+
+**It is built on the assumption that the model can be steered:**
+- **It never sees the PR title, description or commit messages.** That text is where published attacks fooled AI reviewers, so the model sees only excerpts of the changed code, between random markers.
+- **It has no tools and no secrets.** Copilot runs with no tools, MCP servers, repository instructions or extra environment; the other adapters send only the prompt.
+- **It can only raise the result.** On its own it can reach WARN at most. HIGH needs a rule finding on the same lines. Claims that do not match the code are hidden (visible with `--show-info`).
+- **A review that cannot run is reported** (A0, medium), never counted as clean.
+- **Most PRs skip it.** In `auto` mode it runs only when a PR touches code that runs automatically, changes code under a `docs`/`style`/`refactor`/`test`/`chore`/`deps` title, or already has rule findings.
+
+pr-intent itself makes no network calls. Models are reached through small adapter scripts ([`action/llm/`](action/llm/)).
 
 ## Install the CLI
 
@@ -301,7 +313,7 @@ JS tool configs (`eslint.config.js`, `next.config.js`, …), `conftest.py` and `
 | **M1** | `[skip ci]` on a change to code. |
 | **M2** | Command substitution in the branch name, title or file names (Ultralytics, nx). |
 | **I1** | A `docs` PR that changes code beyond comments. |
-| **A1** | *Optional AI review:* the model describes the change as exfiltration, credential access, a loader, persistence, CI privilege escalation, security sabotage or obfuscation. MEDIUM on its own, HIGH when a rule found something on the same lines. |
+| **A1** | *Optional AI review:* a security refusal in the old code is gone or ignored in the new code, or an added line lets someone skip the normal check. MEDIUM on its own, HIGH when a rule found something on the same lines. |
 | **A2** | *Optional AI review:* the model reports text aimed at it inside the code. |
 | **A0** | *Optional AI review:* the review could not run. |
 | **P1** | Changes to pr-intent's own policy. |
