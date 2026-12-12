@@ -19,3 +19,21 @@ serde_json.workspace = true
 
 [lints]
 workspace = true
+
+# `cargo deb -p pr-intent` (used by .github/workflows/release.yml).
+[package.metadata.deb]
+name = "pr-intent"
+maintainer = "pr-intent maintainers <scottmlikens@users.noreply.github.com>"
+copyright = "pr-intent contributors"
+license-file = ["../../LICENSE", "0"]
+extended-description = """\
+pr-intent checks whether a pull request does what it says, and nothing more. It finds \
+the security-relevant capabilities a change adds (sending data off the runner, reading \
+secrets, install-time hooks, lockfile hash swaps, ...) and compares them with what the \
+pull request claims to be. It never executes the code it scans."""
+section = "devel"
+priority = "optional"
+assets = [
+  ["target/release/pr-intent", "usr/bin/", "755"],
+  ["../../README.md", "usr/share/doc/pr-intent/README.md", "644"],
+]
