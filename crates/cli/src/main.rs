@@ -7,6 +7,8 @@ use pr_intent_core::changeset::{self, PrMeta};
 use pr_intent_core::finding::Severity;
 use pr_intent_core::{Options, Report, Verdict, corpus, report};
 
+mod github;
+
 /// Exit codes: 0 = pass/warn, 1 = fail (findings at or above --fail-on), 2 = error.
 #[derive(Parser)]
 #[command(
@@ -23,12 +25,16 @@ struct Cli {
 enum Command {
     /// Scan the changes between two revisions of a local git repository (base...head).
     Scan {
-        /// Base revision (e.g. origin/main).
+        /// Base revision (e.g. origin/main). Defaults to the PR base with --github-event.
+        #[arg(long, required_unless_present = "github_event")]
+        base: Option<String>,
+        /// Head revision. Defaults to the PR head with --github-event, otherwise HEAD.
         #[arg(long)]
-        base: String,
-        /// Head revision (e.g. HEAD).
-        #[arg(long, default_value = "HEAD")]
-        head: String,
+        head: Option<String>,
+        /// Read the PR title, body, author, branch and base/head commits from a GitHub
+        /// event payload (`$GITHUB_EVENT_PATH`). Explicit flags take precedence.
+        #[arg(long, value_name = "PATH")]
+        github_event: Option<PathBuf>,
         /// Path to the repository.
         #[arg(long, default_value = ".")]
         repo: PathBuf,
@@ -41,6 +47,9 @@ enum Command {
         /// PR author (defaults to the head commit author email).
         #[arg(long)]
         author: Option<String>,
+        /// PR head branch name (checked for shell syntax).
+        #[arg(long)]
+        head_ref: Option<String>,
         #[command(flatten)]
         out: OutputArgs,
     },
@@ -76,6 +85,9 @@ struct OutputArgs {
 enum Format {
     Text,
     Json,
+    /// GitHub Actions: annotations, a job summary (`$GITHUB_STEP_SUMMARY`), and the text
+    /// report printed with workflow commands disabled.
+    Github,
 }
 
 fn parse_severity(s: &str) -> Result<Severity, String> {
@@ -98,18 +110,34 @@ fn run() -> Result<ExitCode> {
         Command::Scan {
             base,
             head,
+            github_event,
             repo,
             title,
             body,
             author,
+            head_ref,
             out,
         } => {
+            let event = match &github_event {
+                Some(p) => Some(github::PullRequest::load(p)?),
+                None => None,
+            };
+            let ev = |f: fn(&github::PullRequest) -> &str| {
+                event.as_ref().map(|e| f(e).to_string()).unwrap_or_default()
+            };
             let meta = PrMeta {
-                title: title.unwrap_or_default(),
-                body: body.unwrap_or_default(),
-                author: author.unwrap_or_default(),
+                title: title.unwrap_or_else(|| ev(|e| &e.title)),
+                body: body.unwrap_or_else(|| ev(|e| &e.body)),
+                author: author.unwrap_or_else(|| ev(|e| &e.author)),
+                head_ref: head_ref.unwrap_or_else(|| ev(|e| &e.head_ref)),
                 ..Default::default()
             };
+            let base = base
+                .or_else(|| event.as_ref().map(|e| e.base_sha.clone()))
+                .context("no base revision")?;
+            let head = head
+                .or_else(|| event.as_ref().map(|e| e.head_sha.clone()))
+                .unwrap_or_else(|| "HEAD".into());
             let cs = changeset::load_git(&repo, &base, &head, meta)?;
             emit(&pr_intent_core::analyze(&cs, &options(&out)), &out)
         }
@@ -140,6 +168,7 @@ fn emit(r: &Report, out: &OutputArgs) -> Result<ExitCode> {
             "{}",
             serde_json::to_string_pretty(r).context("serializing report")?
         ),
+        Format::Github => github::emit(r, &options(out))?,
     }
     Ok(if r.verdict == Verdict::Fail {
         ExitCode::from(1)
