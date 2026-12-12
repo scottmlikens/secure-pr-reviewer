@@ -24,7 +24,7 @@ It is deterministic and runs entirely on your runner: no telemetry, no service. 
 > - manifests, lockfiles and binaries;
 > - the PR's own title, body and branch name.
 >
-> The GitHub Action wrapper is not published yet; it comes in week 3. See [RESEARCH.md](RESEARCH.md) for the design and roadmap.
+> It ships as a GitHub Action and as `.deb`/`.tar.gz` packages for Linux x86_64 and aarch64. See [RESEARCH.md](RESEARCH.md) for the design and roadmap.
 
 ## Example
 
@@ -51,6 +51,56 @@ CRITICAL  S5   Decoded data is executed
 ...
 ```
 
+## Use it in GitHub Actions
+
+Add a workflow, then make its job a required status check (a branch ruleset with "Require status checks to pass").
+
+```yaml
+# .github/workflows/pr-intent.yml
+name: pr-intent
+on:
+  pull_request_target: # the default branch's copy of this workflow runs, so a PR cannot edit its own check
+permissions:
+  contents: read
+jobs:
+  pr-intent:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false # checks out the base branch, never the PR
+      - uses: scottmlikens/secure-pr-reviewer@<commit-sha> # v0.1.0
+        with:
+          fail-on: high # info, low, medium, high (default) or critical
+```
+
+**What the action does:**
+- It downloads the release binary matching its own version and runs it only if `gh attestation verify` proves this repository's release workflow built it from the matching tag. Otherwise it refuses to run.
+- It fetches the PR's commits as git objects. Nothing from the PR is checked out or executed, which is why it is safe under `pull_request_target`.
+- It reads the PR's title, body and branch from the event payload, never through the shell.
+- Findings appear as annotations on the changed lines and as a job summary. The job fails at `fail-on` or above.
+
+**Which trigger to use:**
+- **`pull_request_target`** is the tamper-resistant choice. The workflow and the action come from the default branch, so a PR cannot change its own check.
+  - Public repositories may have to opt in to `pull_request_target` in their Actions settings; GitHub announced this for December 2026.
+  - zizmor's `dangerous-triggers` audit will flag the trigger. Here it is deliberate: the workflow never checks out PR code.
+- **`pull_request`** is simpler, but a PR can edit the workflow file and the edited copy is what runs. pr-intent reports workflow edits, but a removed or neutered check cannot report itself. Use it together with organization-required workflows or rulesets that restrict workflow edits.
+
+**Other things to know:**
+- Pin the action by commit SHA with the version in a comment, as above. The binary it downloads is tied to that version.
+- `build-from-source: "true"` compiles pr-intent from the action's source instead of downloading it.
+- The action runs on Linux runners only (x86_64 and arm64).
+
+## Install the CLI
+
+Each [release](https://github.com/scottmlikens/secure-pr-reviewer/releases) has static Linux binaries (`.tar.gz`), Debian packages (`.deb`) for amd64 and arm64, and `SHA256SUMS`:
+
+```sh
+gh release download v0.1.0 --repo scottmlikens/secure-pr-reviewer --pattern 'pr-intent_*_amd64.deb'
+gh attestation verify pr-intent_0.1.0-1_amd64.deb --repo scottmlikens/secure-pr-reviewer
+sudo apt install ./pr-intent_0.1.0-1_amd64.deb
+```
+
 ## Usage
 
 ```sh
@@ -64,7 +114,11 @@ pr-intent scan --base main --head feature --title "ci: refresh build cache" --fo
 pr-intent corpus corpus
 ```
 
-Options: `--fail-on <severity>` (default `high`), `--show-info`, `--format text|json`.
+Options:
+- `--fail-on <severity>` (default `high`);
+- `--show-info`;
+- `--format text|json|github`;
+- `--github-event <path>`, which reads the PR title, body, author, branch and commits from a GitHub event payload.
 
 Exit codes:
 
@@ -228,6 +282,24 @@ cargo run -- corpus corpus -v # corpus with full reports for failures
 ```
 
 Add a corpus fixture for every new rule and every false positive you fix: `corpus/<malicious|benign>/<name>/{pr.json, base/, head/, expected.json}`.
+
+### Releasing
+
+1. Set `version` in `[workspace.package]` of `Cargo.toml` and merge that change.
+2. Tag the merge commit and push the tag:
+
+   ```sh
+   git tag v0.1.0 && git push origin v0.1.0
+   ```
+
+[`release.yml`](.github/workflows/release.yml) then takes over:
+- it checks that the tag matches `Cargo.toml` and creates a draft release;
+- it tests and builds static binaries for x86_64 and aarch64;
+- it packages each as `.tar.gz` and `.deb` (with [cargo-deb](https://crates.io/crates/cargo-deb));
+- it attests their build provenance, which requires a public repository on GitHub Free, Pro and Team plans;
+- it uploads them with `SHA256SUMS` and publishes the release.
+
+Because assets are added before publishing, this works with immutable releases. Tags with a suffix (`v0.2.0-rc.1`) become pre-releases.
 
 ## License
 

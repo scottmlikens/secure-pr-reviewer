@@ -14,10 +14,11 @@
    - About 40 deterministic rules extract a **capability diff**: the new things the code can do. That covers env and secret reads, outbound network calls, OIDC token minting, decode-then-execute, hooks that run at install, import, build or test time, and CI trigger, permission or runner changes.
    - A table that maps each title category to an allowed scope makes "and nothing more" a deterministic check.
    - The LLM is optional and isolated. It can only *raise* risk, and it never sees the PR description next to the code. In published research, framing in the PR description fooled LLM review pipelines in 32 of 33 cases.
-3. **Write the core in Rust, wrapped by a node24 shim with no dependencies.**
+3. **Write the core in Rust, wrapped by a small composite Action.**
    - One static binary serves as the Action, the CLI and later an App server.
-   - Parsing comes from ast-grep and zizmor's published crates.
-   - The shim downloads a SHA-256-pinned binary. No Docker, and no npm dependency tree.
+   - Parsing uses hand-written lexers for shell and source code rather than ast-grep or tree-sitter (see the week-1 and week-2 notes in §7).
+   - The Action downloads the release binary and runs it only after `gh attestation verify` proves our release workflow built it. No Docker, and no npm dependency tree.
+   - *(Originally planned as a node24 shim with a committed SHA-256 manifest. That changed in week 3; see §5.5.)*
 4. **Run on `pull_request_target` and never check out PR code.**
    - The diff comes from the API and the config from the default branch, and the scanner fails closed.
    - The PR cannot edit its own scanner, and fork PRs still get the LLM key.
@@ -478,7 +479,8 @@ jobs:
 ### 5.5 Supply chain of the Action itself (tj-actions is the cautionary tale)
 
 - **Packaging:**
-  - a `node24` shim with **zero npm dependencies**: it picks the platform asset, verifies a SHA-256 committed in the action repo, caches it in `RUNNER_TOOL_CACHE`, and runs it;
+  - **as built (week 3):** a bash composite action (the Action targets Linux only). It picks the platform asset of the release matching its own version, and runs it only if `gh attestation verify` passes. That check requires our `release.yml` as the signer, the release tag as the source ref, and a GitHub-hosted runner;
+  - this replaced the planned node24 shim with a SHA-256 manifest committed in the action repo. A manifest cannot be committed under the same tag whose build produces the hashes; attestations bind the binary to the tag and workflow instead;
   - no Docker (slow, and [fails on `ubuntu-slim`](https://docs.github.com/en/actions/reference/runners/github-hosted-runners));
   - Node 20 was removed from runners on 2026-09-23 ([changelog](https://blog.github.com/changelog/2026-09-24-node-20-is-no-longer-available-in-github-actions/)).
 - **Releases:**
@@ -580,7 +582,7 @@ crates/llm/      provider trait, anthropic + openai-compatible adapters, prompts
 crates/github/   thin REST client: PR metadata/files, check runs, sticky comment
 crates/cli/      `scan --base --head` · `pr <url>` · `audit` · `action` mode · SARIF/markdown/JSON output
 rules/           ast-grep YAML rules with metadata {capability, severity, confidence, intent_hints}
-action/          action.yml + index.js (node24, zero deps, SHA-256 manifest)
+action.yml       composite action; action/install.sh (verified download) + action/scan.sh
 corpus/          malicious/ + benign/ fixtures: {pr.json, diff.patch, expected.json}
 ```
 
@@ -604,7 +606,22 @@ allow:   []                # baseline exceptions, reviewed via CODEOWNERS
 
 ## 7. MVP plan (about 4 weeks, solo)
 
-> **Status (2026-12-11): week 2 done.** See the week-2 note below the table.
+> **Status (2026-12-11): week 2 done; week 3 started.** See the notes below the table.
+>
+> **Week 3 so far:**
+> - **Release pipeline** (`release.yml`):
+>   - triggered by a tag push;
+>   - creates a draft, then builds static musl binaries for x86_64 and aarch64;
+>   - packages them as `.tar.gz` and `.deb` (cargo-deb);
+>   - attests build provenance when the repository is public;
+>   - adds `SHA256SUMS`, then publishes, so it is compatible with immutable releases.
+> - **Composite Action** (root `action.yml`). The design changed: it is a bash composite action instead of a node24 shim, because the Action targets Linux only.
+>   - It verifies the release binary with `gh attestation verify` (signer workflow, source tag, no self-hosted runners) instead of a committed SHA-256 manifest. A manifest cannot be committed under the same tag it describes.
+>   - It fetches PR commits as objects, deepening shallow clones until the merge base is found.
+>   - It reports through escaped annotations and a job summary.
+>   - CI dogfoods it on this repository's PRs.
+> - **CLI:** `--github-event` reads PR metadata from the event file, so a PR body larger than 128 KB cannot break argument passing and PR text never touches the shell. `--format github` added; `sanitize` now escapes line feeds.
+> - **Still to do:** the check-run API, a sticky PR comment, the `audit` subcommand, and PR-files-API ingestion.
 >
 > **Week 1:**
 > - **Built:** workspace; CI with fmt, clippy, tests, cargo-deny and zizmor; diff ingestion from fixtures and local git; file classifier; intent parser; W1–W11 workflow rules; S1–S7/X1 shell rules; 19-fixture corpus.
@@ -616,7 +633,7 @@ allow:   []                # baseline exceptions, reviewed via CODEOWNERS
 |---|---|
 | 1 | Cargo workspace, CI with zizmor and cargo-deny, and `dist init`. Diff ingestion from local `git diff` or the PR files API. File-role classifier. **Workflow analyzer** (W1–W11) with yamlpath spans and tree-sitter-bash over `run:` (S1–S7). 15 corpus fixtures, including HashiCorp- and tj-actions-style cases. |
 | 2 | ast-grep rule loader and about 40 rules (H, O, N, L, B families). Manifest and lockfile analyzers. Capability-diff JSON. **Intent scope table (§3.2)** and verdict logic. Corpus grown to about 40 fixtures, including benign look-alikes (honestly described telemetry, legitimate postinstall, Go `init()` driver registration). |
-| 3 | GitHub reads, check run + annotations, sticky comment, job summary. node24 shim. `audit` subcommand. Release pipeline: immutable releases, attestations, SHA-256 manifest. Test matrix: ubuntu x64/arm64 and ubuntu-slim (the Action is Linux-only, see §10). **Tag v0.1.0: deterministic only.** |
+| 3 | GitHub reads, check run + annotations, sticky comment, job summary. Composite Action with attestation-verified install. `audit` subcommand. Release pipeline: immutable releases, attestations, `SHA256SUMS`. Test matrix: ubuntu x64/arm64 and ubuntu-slim (the Action is Linux-only, see §10). **Tag v0.1.0: deterministic only.** |
 | 4 | `replay` command over about 200–1,000 historical public PRs to measure the benign false-positive rate. Precision/recall report on the corpus. Tune severities and path roles. Docs: threat model, required-check setup tiers (§5.1), and the event-policy opt-in for public repos. Dogfood. **v0.1.x hardening.** |
 | later | LLM "what is this PR really?" layer (§4): an independent description of the diff compared against the claim; raise-only. Model access per §4.4: Copilot via the built-in token first, then BYOK. Ships after the benchmark exists. |
 
