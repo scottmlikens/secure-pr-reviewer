@@ -58,6 +58,12 @@ git cat-file -e "$head^{commit}" 2>/dev/null || git fetch --no-tags --quiet orig
 # makes network calls.
 llm_args=()
 mode=${PR_INTENT_LLM_MODE:-auto}
+# On pull_request, GitHub gives runs for pull requests from forks no secrets, and in
+# public repositories a read-only token. Dependabot's runs get only Dependabot secrets.
+fork=$(jq -r '.pull_request.head.repo.id != .pull_request.base.repo.id' "$GITHUB_EVENT_PATH")
+public=$(jq -r '.repository.private == false' "$GITHUB_EVENT_PATH")
+fork_run=false
+[[ $GITHUB_EVENT_NAME == pull_request && $fork == true ]] && fork_run=true
 case ${PR_INTENT_LLM:-none} in
   none | "") ;;
   local)
@@ -68,12 +74,31 @@ case ${PR_INTENT_LLM:-none} in
       --llm-excerpt-chars "${PR_INTENT_LLM_EXCERPT_CHARS:-8000}")
     ;;
   copilot | anthropic | openai)
-    llm_args=(--llm-command "$GITHUB_ACTION_PATH/action/llm/$PR_INTENT_LLM.sh" --llm-mode "$mode"
+    # A review this run cannot make, whatever the pull request holds, is noted in the
+    # report rather than raised as a failed review (A0) on every such pull request.
+    unavailable=""
+    forks="Run pr-intent on pull_request_target to review pull requests from forks too."
+    if [[ $PR_INTENT_LLM == copilot ]]; then
+      if [[ $fork_run == true && $public == true ]]; then
+        unavailable="this pull request comes from a fork, and on pull_request GitHub gives its run a read-only token, which cannot use Copilot. $forks"
+      fi
+    elif [[ -z ${PR_INTENT_LLM_API_KEY:-} ]]; then
+      if [[ $fork_run == true ]]; then
+        unavailable="this pull request comes from a fork, and on pull_request GitHub gives its run no secrets. $forks"
+      elif [[ ${GITHUB_ACTOR:-} == "dependabot[bot]" ]]; then
+        unavailable="Dependabot's runs get only Dependabot secrets. Add the API key there as well to review its pull requests."
+      else
+        echo "::warning title=pr-intent::llm-api-key is empty, so the AI review cannot run. Is the secret set, and passed as llm-api-key?"
+      fi
+    fi
+    llm_args=(--llm-mode "$mode"
       --llm-timeout "${PR_INTENT_LLM_TIMEOUT:-300}"
       --llm-max-chunks "${PR_INTENT_LLM_MAX_EXCERPTS:-8}"
       --llm-excerpt-chars "${PR_INTENT_LLM_EXCERPT_CHARS:-24000}")
-    if [[ $PR_INTENT_LLM != copilot && -z ${PR_INTENT_LLM_API_KEY:-} ]]; then
-      echo "::warning title=pr-intent::llm-api-key is empty, so the AI review cannot run. Is the secret set? Pull requests from forks get no secrets on pull_request; use pull_request_target."
+    if [[ -n $unavailable ]]; then
+      llm_args+=(--llm-unavailable "$unavailable")
+    else
+      llm_args+=(--llm-command "$GITHUB_ACTION_PATH/action/llm/$PR_INTENT_LLM.sh")
     fi
     ;;
   *)
@@ -106,7 +131,11 @@ fi
 # The sticky comment is a convenience: failing to post it never changes the verdict.
 if [[ ${PR_INTENT_COMMENT:-true} == true && -s $comment_file ]]; then
   if ! "$GITHUB_ACTION_PATH/action/comment.sh" "$number" "$comment_file"; then
-    echo "::warning title=pr-intent::could not post or update the pull request comment. Give the job 'pull-requests: write', or set 'comment: false'."
+    if [[ $fork_run == true ]]; then
+      echo "::notice title=pr-intent::no pull request comment: on pull_request, GitHub gives the run for a pull request from a fork a read-only token. The result is in the check and the job summary."
+    else
+      echo "::warning title=pr-intent::could not post or update the pull request comment. Give the job 'pull-requests: write', or set 'comment: false'."
+    fi
   fi
 fi
 exit "$status"
