@@ -1,27 +1,34 @@
 #!/usr/bin/env bash
-# pr-intent AI-review adapter for OpenAI-compatible chat-completions APIs (OpenAI, Azure
-# OpenAI, Gemini, Groq, OpenRouter, Mistral, Ollama, vLLM, LiteLLM, ...).
+# pr-intent AI-review adapter for OpenAI and other chat-completions APIs (Azure OpenAI,
+# Gemini, Groq, OpenRouter, Mistral, Ollama, vLLM, LiteLLM, ...).
 #
-# Reads {"system": ..., "user": ...} on stdin and prints the model's answer. The API key
-# is passed to curl in a header file, never on the command line.
+# Reads {"system": ..., "user": ..., "schema": ...} on stdin and prints the model's answer.
+# The API key is passed to curl in a header file, never on the command line.
 set -euo pipefail
 
 : "${PR_INTENT_LLM_API_KEY:?set llm-api-key (from a secret)}"
-: "${PR_INTENT_LLM_MODEL:?set llm-model}"
-base=${PR_INTENT_LLM_BASE_URL:-https://api.openai.com/v1}
+api=https://api.openai.com/v1
+base=${PR_INTENT_LLM_BASE_URL:-$api}
+base=${base%/}
+model=${PR_INTENT_LLM_MODEL:-}
+if [[ -z $model && $base == "$api" ]]; then
+  model=gpt-6.2-sol
+fi
+: "${model:?set llm-model}"
 
+umask 077
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
-umask 077
+# shellcheck source=action/llm/http.sh
+source "$(dirname "${BASH_SOURCE[0]}")/http.sh"
 printf 'Authorization: Bearer %s\n' "$PR_INTENT_LLM_API_KEY" >"$work/headers"
+cat >"$work/prompt.json"
 
-# Enforce the answer's JSON schema where the provider supports it (OpenAI, Ollama, vLLM,
-# Gemini, ...); otherwise fall back to plain JSON mode.
+# request FORMAT SAMPLING
 request() {
-  jq -c --arg model "$PR_INTENT_LLM_MODEL" --arg format "$1" \
+  jq -c --arg model "$model" --arg format "$1" --arg sampling "$2" \
     --arg effort "${PR_INTENT_LLM_REASONING_EFFORT:-}" '{
     model: $model,
-    temperature: 0,
     response_format: (if $format == "schema"
       then {type: "json_schema", json_schema: {name: "review", strict: true, schema: .schema}}
       else {type: "json_object"} end),
@@ -29,17 +36,29 @@ request() {
       {role: "system", content: .system},
       {role: "user", content: .user}
     ]
-  } + (if $effort == "" then {} else {reasoning_effort: $effort} end)' "$work/prompt.json" >"$work/body.json"
-  # pr-intent enforces the real time limit (--llm-timeout) by stopping this adapter;
-  # curl's own limit only has to be longer, since local models can need minutes.
-  curl -fsS --max-time "${PR_INTENT_LLM_CURL_TIMEOUT:-900}" --retry 2 \
-    -H @"$work/headers" -H 'Content-Type: application/json' \
-    --data-binary @"$work/body.json" "${base%/}/chat/completions"
+  } + (if $sampling == "fixed" then {temperature: 0} else {} end)
+    + (if $effort == "" then {} else {reasoning_effort: $effort} end)' "$work/prompt.json" >"$work/body.json"
+  post "$base/chat/completions"
 }
 
-cat >"$work/prompt.json"
-if ! reply=$(request schema); then
-  echo "pr-intent: structured output failed, retrying in plain JSON mode" >&2
-  reply=$(request json)
+# The answer's JSON schema is enforced where the provider can do that, else plain JSON mode.
+# Temperature 0 makes small models steadier, but reasoning models (all current OpenAI
+# models) reject it. Servers differ in what they accept, so try the next combination.
+attempts=("schema fixed" "json fixed" "schema default" "json default")
+if [[ $base == "$api" ]]; then
+  attempts=("schema default" "json default")
 fi
-jq -er '.choices[0].message.content' <<<"$reply"
+for attempt in "${attempts[@]}"; do
+  read -r format sampling <<<"$attempt"
+  if request "$format" "$sampling"; then
+    if jq -er '.choices[0].message | select(.refusal | not) | .content | select(. != null and . != "")' "$work/reply" 2>/dev/null; then
+      exit 0
+    fi
+    echo "pr-intent: the model declined or returned no answer ($(jq -r '.choices[0].finish_reason // "no reason given"' "$work/reply"))" >&2
+    exit 1
+  fi
+  # No other combination helps against these.
+  case $status in 000 | 401 | 402 | 403 | 404 | 429) break ;; esac
+done
+explain
+exit 1

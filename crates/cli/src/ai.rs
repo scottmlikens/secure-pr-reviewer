@@ -2,7 +2,7 @@
 //!
 //! pr-intent itself makes no network calls. For each excerpt it starts the adapter,
 //! writes `{"system": …, "user": …}` as JSON to its stdin, and reads the model's answer
-//! from its stdout. Adapters for Copilot and OpenAI-compatible APIs live in `action/llm/`.
+//! from its stdout. Adapters for Copilot, Anthropic and OpenAI live in `action/llm/`.
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};

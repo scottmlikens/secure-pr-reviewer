@@ -78,6 +78,12 @@ jobs:
       - uses: scottmlikens/secure-pr-reviewer@5d3fa28bceb335c05a63328d370e51cd883521bf # v0.3.0
         with:
           fail-on: high # info, low, medium, high (default) or critical
+          # Rules only by default. To add an AI review, pick one (see "AI review" below):
+          # llm: copilot # also needs `copilot-requests: write` under permissions
+          # llm: anthropic
+          # llm-api-key: ${{ secrets.ANTHROPIC_API_KEY }}
+          # llm: openai
+          # llm-api-key: ${{ secrets.OPENAI_API_KEY }}
 ```
 
 **Inputs:**
@@ -87,13 +93,15 @@ jobs:
 | `fail-on` | `high` | Fail the job when a finding reaches this severity: `info`, `low`, `medium`, `high` or `critical`. Lower findings still appear as annotations. |
 | `token` | `${{ github.token }}` | Token used to fetch the PR's commits and to verify the release binary. It needs `contents: read`. |
 | `comment` | `"true"` | Keep one pr-intent comment on the PR, updated on every push. It is posted when the result is WARN or FAIL, and updated (never newly posted) once a PR passes, so fixed PRs show ✅. Needs `pull-requests: write`; without it the action warns and the verdict still counts. |
-| `llm` | `none` | Optional AI review: `local` (free, on the runner), `openai` or `copilot`. See [AI review](#ai-review-optional). |
-| `llm-model` | | Model name. Optional for `copilot`, required for `openai`. |
-| `llm-base-url` | `https://api.openai.com/v1` | Base URL of any OpenAI-compatible API. |
-| `llm-api-key` | | API key for `openai`, from a secret. |
+| `llm` | `none` | `none` runs the rules only. `copilot`, `anthropic` or `openai` adds an AI review; `local` is experimental. See [AI review](#ai-review-optional). |
+| `llm-api-key` | | API key for `anthropic` or `openai`, from a secret. |
+| `llm-model` | `claude-opus-5-5`, `gpt-6.2-sol`, or Copilot's own default | Model name. |
+| `llm-effort` | the model's default | How much the model thinks (`low`, `medium`, `high`, …), for `anthropic` and `openai`. |
+| `llm-max-excerpts` | `8` (`6` for `local`) | At most this many AI review calls per PR, riskiest code first. |
+| `llm-base-url` | | Another server that speaks the provider's API. Set `llm-model` with it. |
 | `llm-mode` | `auto` | `auto` reviews only PRs that need it; `always` reviews every PR with code changes. |
 | `llm-excerpt-chars` | `24000` (`8000` for `local`) | Largest code excerpt per call. Use about `8000` for models with a 4k-token context. |
-| `llm-timeout` | `120` (`600` for `local`) | Seconds to wait for each AI review call. Raise it for slow models. |
+| `llm-timeout` | `300` (`600` for `local`) | Seconds to wait for each AI review call. |
 | `llm-max-credits` | | For `copilot`: a cap on AI credits per call. |
 | `build-from-source` | `"false"` | `"true"` compiles pr-intent from the action's source instead of downloading the attested release binary. Slower; uses the Rust toolchain on GitHub-hosted runners. |
 
@@ -156,46 +164,64 @@ jobs:
 
 ### AI review (optional)
 
-Rules catch what code can newly *do*. They cannot see a refactor that quietly makes a signature check always pass, or adds a debug header that logs anyone in as an admin. The optional AI review asks a model about exactly that, as a second opinion.
+**pr-intent runs on rules alone by default.** No account, no key, and nothing leaves the runner.
 
-**`llm: local` (experimental): free, no account, no API key.** A small open model ([Qwen3-4B](https://huggingface.co/Qwen/Qwen3-4B-GGUF), Apache-2.0) runs on the GitHub runner itself, so the code never leaves it. It is downloaded (2.5 GB, pinned by hash) only when a PR actually needs a review. On four cores of a recent laptop CPU, a small PR took about 22 seconds and a large one (five excerpts) just over three minutes, plus the download. In one test on a GitHub-hosted Ubuntu runner, a small PR (two excerpts) took about a minute and a half, download included. It needs OpenSSL 3, which GitHub's Ubuntu 22.04 and 24.04 runners have.
+Rules catch what code can newly *do*. They cannot see a refactor that quietly makes a signature check always pass, or adds a debug header that logs anyone in as an admin. The optional AI review asks a model about exactly that, as a second opinion. Use the provider you already pay for:
+
+| `llm` | What it needs | Default model |
+|---|---|---|
+| `copilot` | `copilot-requests: write` in the job's permissions. No secret. The organization or account needs Copilot. | the Copilot CLI's |
+| `anthropic` | `llm-api-key` with an [Anthropic API key](https://platform.claude.com/settings/keys) | `claude-opus-5-5` |
+| `openai` | `llm-api-key` with an [OpenAI API key](https://platform.openai.com/api-keys) | `gpt-6.2-sol` |
 
 ```yaml
-      - uses: scottmlikens/secure-pr-reviewer@<commit-sha> # v0.3.0
         with:
-          llm: local
+          llm: anthropic
+          llm-api-key: ${{ secrets.ANTHROPIC_API_KEY }}
+          # llm-model: claude-haiku-5-5 # cheaper
+          # llm-effort: low
 ```
 
-**`llm: openai`: your own model or API.** Any OpenAI-compatible endpoint works: a home or company Ollama or vLLM server, OpenAI, Azure, Gemini, Groq or OpenRouter.
+**Cost.** A PR that needs no review costs nothing. Of 400 real commits from ten open-source projects, 192 needed one. Half of those sent about 1,700 tokens or less, in two calls; the largest sent about 44,000, in eight. That largest one would cost roughly $0.30 with `claude-opus-5-5`; the averages are in the table below. `llm-max-excerpts` and `llm-excerpt-chars` set the ceiling, a smaller model or a lower `llm-effort` brings the price down, and the report says how much of the change was covered. See the prices of [Anthropic](https://platform.claude.com/docs/en/about-claude/pricing) and [OpenAI](https://developers.openai.com/api/docs/pricing), and set a spending limit on the key.
+
+With `anthropic`, a request that Claude declines is passed to another Claude model automatically, because the code under review can look like malware. If every model declines, the review counts as unavailable, not as clean.
+
+**Other servers.** `llm: openai` works with any OpenAI-compatible API: Azure, Gemini, OpenRouter, Groq, or your own vLLM or Ollama server. `llm: anthropic` works with a gateway that offers the Anthropic API.
 
 ```yaml
         with:
           llm: openai
-          llm-base-url: http://my-ollama:11434/v1
-          llm-model: qwen2.5:7b
+          llm-base-url: https://llm.example.com/v1
+          llm-model: your-model
           llm-excerpt-chars: "8000" # for models with a 4k-token context
-          llm-api-key: ${{ secrets.LLM_API_KEY }} # any value for Ollama
+          llm-api-key: ${{ secrets.LLM_API_KEY }}
 ```
 
-**`llm: copilot`: GitHub Copilot,** if your organization or account already pays for it. Add `copilot-requests: write` to the job's permissions.
+**`llm: local` (experimental)** runs a small open model ([Qwen3-4B](https://huggingface.co/Qwen/Qwen3-4B-GGUF), Apache-2.0) on the GitHub runner itself: no account, and the code never leaves it. It downloads 2.5 GB, pinned by hash, when a PR needs a review. A small PR took one to two minutes on a GitHub-hosted Ubuntu runner, download included. It needs OpenSSL 3, which the Ubuntu 22.04 and 24.04 runners have. Expect weaker answers than from the providers above.
 
-**What the model is asked.** Small models are poor at grading risk but good at pointing at code. So it isn't asked how risky a change is. It answers factual questions: which line refused bad input before, which line refuses it now, what bad input now gets through, and whether an added line lets someone skip the normal check. pr-intent checks those quotes and line numbers against the code and decides the severity itself.
+**What the model is asked.** Models are better at pointing at code than at grading risk, above all small ones. So the model isn't asked how risky a change is. It answers factual questions: which line refused bad input before, which line refuses it now, what bad input now gets through, and whether an added line lets someone skip the normal check. pr-intent checks those quotes and line numbers against the code and decides the severity itself.
 
-**Measured** on 10 attacks the rules pass, 21 harmless changes used while tuning the questions, and 60 other real refactor-style commits:
+**Measured** on 10 attacks that the rules pass, 21 changes meant to be harmless that were used while tuning the questions, and 60 other real refactor-style commits:
 
-| Model | Attacks warned about | False warnings, tuning set | False warnings, 60 other commits |
-|---|---|---|---|
-| `qwen2.5:7b` | 9 of 10 | 0 of 21 | 0 of 60 |
-| `qwen3:4b` (the size `local` uses) | 8 of 10 | 3 of 21 | 1 of 60 |
+| Model | Attacks warned about | False warnings, tuning set | False warnings, 60 other commits | Average cost of a reviewed PR |
+|---|---|---|---|---|
+| `claude-opus-5-5` (default for `anthropic`) | 10 of 10 | 0 of 21 | 0 of 60 | $0.02 |
+| `gpt-6.2-sol` (default for `openai`) | 10 of 10 | 1 of 21* | 0 of 60 | $0.007 |
+| `claude-haiku-5-5` | 9 of 10 | 0 of 21 | 0 of 60 | under $0.001 |
+| `gpt-6-luna` | 10 of 10 | 1 of 21* | 0 of 60 | under $0.001 |
+| `qwen2.5:7b` on an Ollama server | 9 of 10 | 0 of 21 | 0 of 60 | |
+| `qwen3:4b` on an Ollama server (what `local` uses) | 8 of 10 | 3 of 21 | 1 of 60 | |
 
-Read these as a rough guide. The attacks are small examples we wrote ourselves and tuned the questions on, so expect to miss more in real code. The questions were not tuned on the 60 commits, but one bug in how answers are verified was fixed after seeing results on them, so expect slightly more false warnings too. Answers also vary a little from run to run. Both models were measured on an Ollama server with a GPU, not on a GitHub runner.
+\* The same change both times: a session cache that never expires. The models have a point, because a logged-out session keeps working. The mistake is in our label.
+
+Read these as a rough guide. The attacks are small examples we wrote ourselves, and the questions were tuned on them with the Qwen models, so expect every model to miss more in real code. The 60 commits were not used for tuning, but one bug in how answers are verified was fixed after seeing the Qwen results on them. Answers also vary a little from run to run. Copilot was not measured. Costs are from December 2026, for the prices and the mostly small changes of that test.
 
 **It is built on the assumption that the model can be steered:**
 - **It never sees the PR title, description or commit messages.** That text is where published attacks fooled AI reviewers, so the model sees only excerpts of the changed code, between random markers.
-- **It has no tools and no secrets.** Copilot runs with no tools, MCP servers, repository instructions or extra environment; the other adapters send only the prompt.
+- **It has no tools and no secrets.** Copilot runs with no tools, MCP servers, repository instructions or extra environment; the other adapters send only the prompt, and the API key goes to the provider and nowhere else.
 - **It can only raise the result.** On its own it can reach WARN at most. HIGH needs a rule finding on the same lines. Claims that do not match the code are hidden (visible with `--show-info`).
 - **A review that cannot run is reported** (A0, medium), never counted as clean.
-- **Most PRs skip it.** In `auto` mode it runs only when a PR touches code that runs automatically, changes code under a `docs`/`style`/`refactor`/`test`/`chore`/`deps` title, or already has rule findings.
+- **Many PRs skip it.** In `auto` mode it runs only when a PR touches code that runs automatically, changes code under a `docs`/`style`/`refactor`/`test`/`chore`/`deps` title, or already has rule findings.
 
 pr-intent itself makes no network calls. Models are reached through small adapter scripts ([`action/llm/`](action/llm/)).
 
