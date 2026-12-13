@@ -6,6 +6,10 @@ name: release
 #
 # The release is created as a draft, filled, and published last, so it works with
 # immutable releases: nothing is added after publication.
+#
+# Nothing runs until a reviewer approves the run in the `release` environment, which
+# only v* tags may use. Every later job needs the first one, so one approval covers the
+# whole release. Repository rulesets let only admins create, move or delete v* tags.
 
 on:
   push:
@@ -23,6 +27,7 @@ jobs:
   draft:
     name: Create draft release
     runs-on: ubuntu-latest
+    environment: release # waits for a reviewer's approval
     permissions:
       contents: write
     steps:

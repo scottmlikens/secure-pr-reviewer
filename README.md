@@ -438,6 +438,7 @@ Add a corpus fixture for every new rule and every false positive you fix: `corpu
    ```
 
 [`release.yml`](.github/workflows/release.yml) then takes over:
+- it waits until a reviewer approves the run (Actions → the run → Review deployments). The `release` environment requires that approval and accepts only `v*` tags. Repository rulesets let only admins create, move or delete `v*` tags;
 - it checks that the tag matches `Cargo.toml` and creates a draft release;
 - it tests and builds static binaries for x86_64 and aarch64;
 - it packages each as `.tar.gz` and `.deb` (with [cargo-deb](https://crates.io/crates/cargo-deb));
