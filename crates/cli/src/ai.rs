@@ -51,7 +51,7 @@ pub fn review(cs: &ChangeSet, report: &mut Report, opts: &Options, args: &Args) 
     let Some(program) = &args.llm_command else {
         return Ok(());
     };
-    let reason = match (llm::should_review(report), args.llm_mode) {
+    let reason = match (llm::should_review(cs, report), args.llm_mode) {
         (Some(r), _) => r,
         (None, Mode::Always) => "requested for every PR".into(),
         (None, Mode::Auto) => {
