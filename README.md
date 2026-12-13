@@ -17,7 +17,7 @@ It then compares those capabilities with what the PR claims to be. A `docs:` PR 
 
 It is deterministic and runs entirely on your runner: no telemetry, no service. Nothing from the scanned change is executed. The PR title and body are reduced to a category (`docs`, `ci`, `deps`, …) and never interpreted further.
 
-> **Status: v0.1 in development.** It analyzes:
+> **Status: 0.x, in active development.** It analyzes:
 > - GitHub Actions workflows, composite actions and their shell;
 > - source code in 11 language families;
 > - install, build, test, IDE, git and agent hooks;
@@ -53,12 +53,30 @@ CRITICAL  S5   Decoded data is executed
 
 ## Use it in GitHub Actions
 
-Add a workflow, then make its job a required status check (a branch ruleset with "Require status checks to pass").
-
 See it run in [secure-pr-reviewer/pr-intent-demo](https://github.com/secure-pr-reviewer/pr-intent-demo/pulls):
 - [a "docs" PR that adds a credential-stealing workflow](https://github.com/secure-pr-reviewer/pr-intent-demo/pull/1) fails;
 - [a "chore" PR whose `postinstall` ships `process.env`](https://github.com/secure-pr-reviewer/pr-intent-demo/pull/2) fails;
 - [a real typo fix](https://github.com/secure-pr-reviewer/pr-intent-demo/pull/3) passes.
+
+**1. In a public repository, allow `pull_request_target` for this workflow first.** Since December 2, 2026, GitHub [blocks it by default](https://github.blog/changelog/2026-11-02-pull_request_target-blocked-by-default-december-2) in public repositories, and without this step every run ends in `startup_failure`. Private repositories can skip it. Use one of these:
+
+- **The UI:** Settings → Actions → Policies → new policy. Target the workflow path `.github/workflows/pr-intent.yml`, add an event rule that allows `pull_request_target`, and set it to active.
+- **The API** (replace `OWNER/REPO`):
+
+  ```sh
+  gh api -X POST repos/OWNER/REPO/actions/policies --input - <<'JSON'
+  {
+    "name": "Allow pull_request_target for pr-intent only",
+    "enforcement": "active",
+    "conditions": { "workflow_path": { "include": [".github/workflows/pr-intent.yml"], "exclude": [] } },
+    "rules": [ { "type": "restrict_action_events", "parameters": { "allowed_events": ["pull_request_target"] } } ]
+  }
+  JSON
+  ```
+
+Runs that failed before the policy existed cannot be re-run. Close and reopen the PR, or push to it.
+
+**2. Add the workflow:**
 
 ```yaml
 # .github/workflows/pr-intent.yml
@@ -86,6 +104,8 @@ jobs:
           # llm-api-key: ${{ secrets.OPENAI_API_KEY }}
 ```
 
+**3. Make its job a required status check:** a branch ruleset with "Require status checks to pass".
+
 **Inputs:**
 
 | Input | Default | Meaning |
@@ -109,7 +129,7 @@ jobs:
 
 The job exits 0 on pass or warn, 1 on fail, and 2 when pr-intent could not run. An error fails the check rather than letting the PR through.
 
-**With `pull_request` instead.** This is simpler, but read "Which trigger to use" below first:
+**With `pull_request` instead.** It needs no policy, but read "Which trigger to use" below first:
 
 ```yaml
 # .github/workflows/pr-intent.yml
@@ -118,7 +138,7 @@ on:
   pull_request:
 permissions:
   contents: read
-  pull-requests: write # sticky comment; on PRs from forks the token is read-only and the action only warns
+  pull-requests: write # sticky comment; on PRs from forks the token is read-only, so there is none
 jobs:
   pr-intent:
     runs-on: ubuntu-latest
@@ -137,25 +157,9 @@ jobs:
 - The comment is built so a crafted PR cannot abuse it: evidence goes in code blocks, and `@mentions`, `#references` and links are defused. The action only ever edits its own earlier comment, matched by a hidden marker and by its author.
 
 **Which trigger to use:**
-- **`pull_request_target`** is the tamper-resistant choice. The workflow and the action come from the default branch, so a PR cannot change its own check.
-  - **Public repositories need an Actions event policy.** Since December 2, 2026, GitHub [blocks `pull_request_target` by default](https://github.blog/changelog/2026-11-02-pull_request_target-blocked-by-default-december-2) in public repositories, and the run ends in `startup_failure`. Allow it for this one workflow only, either way:
-    - **In the UI:** Settings → Actions → Policies → new policy. Target the workflow path `.github/workflows/pr-intent.yml`, add an event rule that allows `pull_request_target`, and set it to active.
-    - **With the API:**
-
-      ```sh
-      gh api -X POST repos/OWNER/REPO/actions/policies --input - <<'JSON'
-      {
-        "name": "Allow pull_request_target for pr-intent only",
-        "enforcement": "active",
-        "conditions": { "workflow_path": { "include": [".github/workflows/pr-intent.yml"], "exclude": [] } },
-        "rules": [ { "type": "restrict_action_events", "parameters": { "allowed_events": ["pull_request_target"] } } ]
-      }
-      JSON
-      ```
-
-    Runs that failed before the policy existed cannot be re-run. Close and reopen the PR, or push to it.
-  - zizmor's `dangerous-triggers` audit will flag the trigger. Here it is deliberate: the workflow never checks out PR code.
+- **`pull_request_target`** is the tamper-resistant choice. The workflow and the action come from the default branch, so a PR cannot change its own check. Public repositories need the policy in step 1. zizmor's `dangerous-triggers` audit will flag the trigger; here it is deliberate, because the workflow never checks out PR code.
 - **`pull_request`** is simpler, but a PR can edit the workflow file and the edited copy is what runs. pr-intent reports workflow edits, but a removed or neutered check cannot report itself. Use it together with organization-required workflows or rulesets that restrict workflow edits.
+  - On PRs from forks, GitHub gives the run no secrets and, in public repositories, a read-only token. So for those PRs the AI review is skipped with a note in the report, and there is no sticky comment. The rules still run and the check still counts.
 
 **Other things to know:**
 - Pin the action by commit SHA with the version in a comment, as above. The binary it downloads is tied to that version.
@@ -220,7 +224,7 @@ Read these as a rough guide. The attacks are small examples we wrote ourselves, 
 - **It never sees the PR title, description or commit messages.** That text is where published attacks fooled AI reviewers, so the model sees only excerpts of the changed code, between random markers.
 - **It has no tools and no secrets.** Copilot runs with no tools, MCP servers, repository instructions or extra environment; the other adapters send only the prompt, and the API key goes to the provider and nowhere else.
 - **It can only raise the result.** On its own it can reach WARN at most. HIGH needs a rule finding on the same lines. Claims that do not match the code are hidden (visible with `--show-info`).
-- **A review that cannot run is reported** (A0, medium), never counted as clean.
+- **A review that cannot run is reported** (A0, medium), never counted as clean. The exception is a run that GitHub gives no access to the model: on `pull_request`, PRs from forks get no secrets, and Dependabot's PRs get only Dependabot secrets. There the review could never run, so the report notes that it was skipped instead of warning on every such PR.
 - **Many PRs skip it.** In `auto` mode it runs only when a PR touches code that runs automatically, changes code under a `docs`/`style`/`refactor`/`test`/`chore`/`deps` title, or already has rule findings. Tests are never sent, and neither is a change to comments, blank lines, version numbers or pinned hashes alone: there is nothing in those for the model to judge.
 
 pr-intent itself makes no network calls. Models are reached through small adapter scripts ([`action/llm/`](action/llm/)).
@@ -262,7 +266,7 @@ Exit codes:
 | 1 | fail |
 | 2 | error; treat as failure in CI |
 
-## What it checks (v0.1)
+## What it checks
 
 **Workflows and shell** (`.github/workflows`, composite actions, `run:` blocks, shell scripts)
 
@@ -403,7 +407,7 @@ The remaining warnings are mostly things a reviewer should glance at anyway:
 - a test that references an SSH key path;
 - `curl | sh` in a release workflow.
 
-Targets for v0.1: FAIL ≤ 0.1% and WARN ≤ 2% on benign changes.
+Targets: FAIL ≤ 0.1% and WARN ≤ 2% on benign changes.
 
 
 ## What it cannot do

@@ -30,6 +30,11 @@ pub struct Args {
     /// model's answer. Without it there is no AI review.
     #[arg(long, value_name = "PROGRAM")]
     pub llm_command: Option<PathBuf>,
+    /// The AI review was asked for but cannot run in this environment, for this reason.
+    /// When the change needs a review, the report notes that it was skipped and why;
+    /// nothing is raised. Ignored with --llm-command.
+    #[arg(long, value_name = "REASON")]
+    pub llm_unavailable: Option<String>,
     #[arg(long, value_enum, default_value_t = Mode::Auto)]
     pub llm_mode: Mode,
     /// At most this many excerpts per PR (highest-risk files first).
@@ -48,9 +53,9 @@ pub struct Args {
 const MAX_ANSWER_BYTES: usize = 256 * 1024;
 
 pub fn review(cs: &ChangeSet, report: &mut Report, opts: &Options, args: &Args) -> Result<()> {
-    let Some(program) = &args.llm_command else {
+    if args.llm_command.is_none() && args.llm_unavailable.is_none() {
         return Ok(());
-    };
+    }
     let reason = match (llm::should_review(cs, report), args.llm_mode) {
         (Some(r), _) => r,
         (None, Mode::Always) => "requested for every PR".into(),
@@ -68,6 +73,13 @@ pub fn review(cs: &ChangeSet, report: &mut Report, opts: &Options, args: &Args) 
             .push("AI review skipped: no reviewable code changes".into());
         return Ok(());
     }
+    let Some(program) = &args.llm_command else {
+        // Known before the scan, and true of every pull request like this one (a run
+        // that GitHub gives no secrets): a note. An adapter that fails is raised (A0).
+        let why = args.llm_unavailable.as_deref().unwrap_or_default();
+        report.notes.push(format!("AI review skipped: {why}"));
+        return Ok(());
+    };
     eprintln!(
         "pr-intent: AI review of {} excerpt(s) because {reason}",
         chunks.len()
