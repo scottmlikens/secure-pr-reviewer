@@ -32,7 +32,7 @@ The December 2026 HashiCorp CI compromise, reconstructed in [`corpus/`](corpus/m
 
 ```
 $ pr-intent fixture corpus/malicious/hashicorp-docs-link-check
-pr-intent 0.3.0  ·  FAIL (highest: critical)
+pr-intent 0.4.0  ·  FAIL (highest: critical)
 
 PR       docs: add link check workflow
 Claims   docs (from conventional-commit prefix)
@@ -230,9 +230,9 @@ pr-intent itself makes no network calls. Models are reached through small adapte
 Each [release](https://github.com/scottmlikens/secure-pr-reviewer/releases) has static Linux binaries (`.tar.gz`), Debian packages (`.deb`) for amd64 and arm64, and `SHA256SUMS`:
 
 ```sh
-gh release download v0.3.0 --repo scottmlikens/secure-pr-reviewer --pattern 'pr-intent_*_amd64.deb'
-gh attestation verify pr-intent_0.3.0-1_amd64.deb --repo scottmlikens/secure-pr-reviewer
-sudo apt install ./pr-intent_0.3.0-1_amd64.deb
+gh release download v0.4.0 --repo scottmlikens/secure-pr-reviewer --pattern 'pr-intent_*_amd64.deb'
+gh attestation verify pr-intent_0.4.0-1_amd64.deb --repo scottmlikens/secure-pr-reviewer
+sudo apt install ./pr-intent_0.4.0-1_amd64.deb
 ```
 
 ## Usage
@@ -430,7 +430,7 @@ Add a corpus fixture for every new rule and every false positive you fix: `corpu
 2. Tag the merge commit and push the tag:
 
    ```sh
-   git tag v0.3.0 && git push origin v0.3.0
+   git tag v0.4.0 && git push origin v0.4.0
    ```
 
 [`release.yml`](.github/workflows/release.yml) then takes over:
