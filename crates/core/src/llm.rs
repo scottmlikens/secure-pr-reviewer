@@ -111,7 +111,7 @@ fn reviewable(role: FileRole) -> bool {
     )
 }
 
-/// Why this PR deserves an AI review, or `None` to skip it (most PRs).
+/// Why this PR deserves an AI review, or `None` to skip it.
 pub fn should_review(report: &Report) -> Option<String> {
     let changed: Vec<_> = report
         .files

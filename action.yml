@@ -25,25 +25,29 @@ inputs:
     default: "true"
   llm:
     description: >-
-      Optional AI review of the changed code: `none` (default), `local` (a small open model
-      on the runner itself: no account, key or bill, and code never leaves the runner; a
-      2.5 GB download and slower answers), `copilot` (GitHub Copilot
-      through the workflow token; give the job `copilot-requests: write`), or `openai`
-      (any OpenAI-compatible API; set llm-model, llm-api-key and, if not OpenAI,
-      llm-base-url). The model never sees the PR title or description, has no tools,
-      and can only raise the result, to WARN on its own.
+      Optional AI review of the changed code, on top of the rules. `none` (default): rules
+      only, nothing leaves the runner. `copilot`: GitHub Copilot through the workflow token;
+      give the job `copilot-requests: write`. `anthropic`: Claude, with your llm-api-key.
+      `openai`: OpenAI with your llm-api-key, or any compatible server with llm-base-url.
+      `local` (experimental): a small open model on the runner itself, without an account.
+      The model never sees the PR title or description, has no tools, and can only raise
+      the result, to WARN on its own.
     required: false
     default: none
   llm-model:
-    description: Model name. Optional for copilot (the CLI default is used); required for openai.
+    description: >-
+      Model name. The defaults are claude-opus-5-5 for anthropic, gpt-6.2-sol for openai and
+      the CLI's own default for copilot. Required with llm-base-url.
     required: false
     default: ""
   llm-base-url:
-    description: Base URL of an OpenAI-compatible API (with llm openai).
+    description: >-
+      Another server that speaks the provider's API, for llm openai (Azure, Gemini,
+      OpenRouter, vLLM, Ollama, ...) or anthropic (a gateway). Empty means the provider itself.
     required: false
-    default: https://api.openai.com/v1
+    default: ""
   llm-api-key:
-    description: API key for llm openai. Pass it from a secret.
+    description: API key for llm anthropic or openai. Pass it from a secret.
     required: false
     default: ""
   llm-mode:
@@ -53,6 +57,19 @@ inputs:
       reviews every PR with code changes.
     required: false
     default: auto
+  llm-effort:
+    description: >-
+      How much the model thinks, for models that support it: low, medium, high and so on.
+      More costs more. Empty uses the model's default.
+    required: false
+    default: ""
+  llm-max-excerpts:
+    description: >-
+      At most this many AI review calls per pull request, riskiest code first. Default 8, or
+      6 for llm local. With llm-excerpt-chars this bounds the cost; the report says how
+      much of the change was covered.
+    required: false
+    default: ""
   llm-excerpt-chars:
     description: >-
       Largest code excerpt per AI review call, in characters. Default 24000, or 8000 for
@@ -60,7 +77,7 @@ inputs:
     required: false
     default: ""
   llm-timeout:
-    description: Seconds to wait for each AI review call. Default 120, or 600 for llm local.
+    description: Seconds to wait for each AI review call. Default 300, or 600 for llm local.
     required: false
     default: ""
   llm-max-credits:
@@ -107,6 +124,8 @@ runs:
         PR_INTENT_LLM_MODEL: ${{ inputs.llm-model }}
         PR_INTENT_LLM_BASE_URL: ${{ inputs.llm-base-url }}
         PR_INTENT_LLM_API_KEY: ${{ inputs.llm-api-key }}
+        PR_INTENT_LLM_REASONING_EFFORT: ${{ inputs.llm-effort }}
+        PR_INTENT_LLM_MAX_EXCERPTS: ${{ inputs.llm-max-excerpts }}
         PR_INTENT_LLM_MAX_CREDITS: ${{ inputs.llm-max-credits }}
         PR_INTENT_LLM_TIMEOUT: ${{ inputs.llm-timeout }}
         PR_INTENT_LLM_EXCERPT_CHARS: ${{ inputs.llm-excerpt-chars }}

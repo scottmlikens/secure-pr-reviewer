@@ -63,16 +63,21 @@ case ${PR_INTENT_LLM:-none} in
   local)
     # A small CPU model: short excerpts, patient timeouts, fewer calls.
     llm_args=(--llm-command "$GITHUB_ACTION_PATH/action/llm/local.sh" --llm-mode "$mode"
-      --llm-timeout "${PR_INTENT_LLM_TIMEOUT:-600}" --llm-max-chunks 6
+      --llm-timeout "${PR_INTENT_LLM_TIMEOUT:-600}"
+      --llm-max-chunks "${PR_INTENT_LLM_MAX_EXCERPTS:-6}"
       --llm-excerpt-chars "${PR_INTENT_LLM_EXCERPT_CHARS:-8000}")
     ;;
-  copilot | openai)
+  copilot | anthropic | openai)
     llm_args=(--llm-command "$GITHUB_ACTION_PATH/action/llm/$PR_INTENT_LLM.sh" --llm-mode "$mode"
-      --llm-timeout "${PR_INTENT_LLM_TIMEOUT:-120}"
+      --llm-timeout "${PR_INTENT_LLM_TIMEOUT:-300}"
+      --llm-max-chunks "${PR_INTENT_LLM_MAX_EXCERPTS:-8}"
       --llm-excerpt-chars "${PR_INTENT_LLM_EXCERPT_CHARS:-24000}")
+    if [[ $PR_INTENT_LLM != copilot && -z ${PR_INTENT_LLM_API_KEY:-} ]]; then
+      echo "::warning title=pr-intent::llm-api-key is empty, so the AI review cannot run. Is the secret set? Pull requests from forks get no secrets on pull_request; use pull_request_target."
+    fi
     ;;
   *)
-    echo "::error title=pr-intent::unknown llm '$PR_INTENT_LLM' (use none, local, copilot or openai)"
+    echo "::error title=pr-intent::unknown llm '$PR_INTENT_LLM' (use none, copilot, anthropic, openai or local)"
     exit 2
     ;;
 esac

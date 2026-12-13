@@ -2,7 +2,7 @@
 # pr-intent AI-review adapter for a small model running on the runner itself.
 #
 # The model is downloaded and started the first time it is needed, so PRs that skip the
-# AI review (most of them) never pay for it. scan.sh stops it when the scan ends.
+# AI review never pay for it. scan.sh stops it when the scan ends.
 set -euo pipefail
 
 here=$(dirname "${BASH_SOURCE[0]}")

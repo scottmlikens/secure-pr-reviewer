@@ -376,6 +376,8 @@ The LLM layer is optional and only adds to the deterministic engine, so its reac
    - Most free tiers may use prompts for training, and their limits change often. They are fine for public repositories but not for private code.
 4. **A local model on the runner.** It needs no account, and code never leaves the runner. But hosted runners are CPU-only, so small models are slow and weak judges. It makes sense only as an opt-in, or on self-hosted GPU runners.
 
+> **Update, 2026-12-12:** rules only stays the default. The choices on offer are Copilot, Anthropic and OpenAI with the user's own key, because people who pay for a model already have a provider. The local model works but stays experimental.
+
 **Plan:**
 - Ship adapters in the order Copilot, then OpenAI-compatible, then Anthropic.
 - Send only the hunks behind findings plus the capability diff (week 2's `capabilities` output), not the whole PR. That keeps requests inside small-model and free-tier limits.
