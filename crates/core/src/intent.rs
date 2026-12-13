@@ -97,7 +97,8 @@ static KEYWORDS: LazyLock<Vec<(Regex, Category)>> = LazyLock::new(|| {
     // Order matters: a title that names CI ("Add test workflow") is CI work, not a test.
     let table: &[(&str, Category)] = &[
         (
-            r"\b(bump|upgrade|update)\b.*\b(from|to)\b.*\d",
+            // A version, not the `(#123)` that GitHub appends to a title.
+            r"\b(bump|upgrade|update)\b.*\b(from|to)\b.*[^#\w.]v?\d",
             Category::Deps,
         ),
         (
@@ -242,6 +243,11 @@ mod tests {
         assert_eq!(
             cat("Bump actions/checkout from 4.1.0 to 4.2.0"),
             Category::Deps
+        );
+        assert_eq!(cat("Update Go to v1.25 (#12)"), Category::Deps);
+        assert_eq!(
+            cat("Update e2e tests to use scaffolding containers (#4548)"),
+            Category::Test
         );
         assert_eq!(cat("Implement retries"), Category::Feat);
         assert_eq!(

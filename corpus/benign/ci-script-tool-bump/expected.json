@@ -1,0 +1,7 @@
+{
+  "verdict": "pass",
+  "must_not": [
+    "S5"
+  ],
+  "why": "The script that CI runs fetches the same program, one release later."
+}

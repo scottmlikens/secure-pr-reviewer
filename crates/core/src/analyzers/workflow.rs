@@ -2,15 +2,17 @@
 //! `run:` step). Each version of a file is analyzed on its own; the engine subtracts
 //! base-branch findings from head-branch findings to get what the PR *adds*.
 
-use std::collections::HashSet;
-use std::sync::LazyLock;
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, LazyLock};
 
 use regex::Regex;
 use saphyr::{LoadableYamlNode, MarkedYaml, Scalar, YamlData};
 
+use super::ci;
 use super::shell::{self, Downloads, ShellContext};
 use crate::finding::{Capability, Finding, Severity, normalize_ws};
 use crate::intent::{Category, Intent};
+use crate::repo::RepoView;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DocKind {
@@ -202,7 +204,7 @@ struct Run {
     literal: bool,
 }
 
-struct Step {
+struct StepDoc {
     label: String,
     /// The step has a `name:` or `id:` (so `label` is stable across edits).
     named: bool,
@@ -211,6 +213,8 @@ struct Step {
     run: Option<Run>,
     env: Vec<(String, String)>,
     with: Vec<(String, String, usize)>,
+    cwd: Option<String>,
+    shell: Option<String>,
     continue_on_error: Option<usize>,
 }
 
@@ -223,7 +227,8 @@ struct Job {
     runs_on_line: usize,
     perms: Option<Perms>,
     env: Vec<(String, String)>,
-    steps: Vec<Step>,
+    cwd: Option<String>,
+    steps: Vec<StepDoc>,
     uses: Option<(String, usize)>,
     secrets_inherit: Option<usize>,
     continue_on_error: Option<usize>,
@@ -303,7 +308,7 @@ fn parse_run(n: &Node, lines: &[&str]) -> Option<Run> {
     })
 }
 
-fn parse_steps(n: Option<&Node>, lines: &[&str]) -> Vec<Step> {
+fn parse_steps(n: Option<&Node>, lines: &[&str]) -> Vec<StepDoc> {
     let Some(n) = n else { return Vec::new() };
     items(n)
         .into_iter()
@@ -315,13 +320,15 @@ fn parse_steps(n: Option<&Node>, lines: &[&str]) -> Vec<Step> {
                 .or_else(|| get(s, "id").and_then(scalar))
                 .or_else(|| uses.as_ref().map(|(u, _)| u.clone()))
                 .unwrap_or_else(|| format!("step {}", i + 1));
-            Step {
+            StepDoc {
                 named: get(s, "name").is_some() || get(s, "id").is_some(),
                 label,
                 line: line_of(s),
                 uses,
                 run: get(s, "run").and_then(|r| parse_run(r, lines)),
                 env: parse_env(get(s, "env")),
+                cwd: get(s, "working-directory").and_then(scalar),
+                shell: get(s, "shell").and_then(scalar),
                 with: get(s, "with")
                     .map(|w| {
                         entries(w)
@@ -376,6 +383,144 @@ fn parse_triggers(n: Option<&Node>) -> Vec<Trigger> {
         .collect()
 }
 
+/// `defaults: { run: { working-directory: … } }`
+fn default_cwd(n: &Node) -> Option<String> {
+    let run = get(get(n, "defaults")?, "run")?;
+    get(run, "working-directory").and_then(scalar)
+}
+
+/// One step of a job, as far as what it runs is concerned.
+pub enum Step {
+    Run {
+        script: String,
+        first_line: usize,
+        /// Whether lines of the script are lines of the file.
+        literal: bool,
+        env: HashMap<String, String>,
+        cwd: String,
+    },
+    /// `uses: ./dir`. `inputs` are keyed as they are used: `inputs.NAME`.
+    Local {
+        dir: String,
+        inputs: HashMap<String, String>,
+        line: usize,
+    },
+}
+
+impl Step {
+    pub fn plain(script: String) -> Step {
+        Step::Run {
+            script,
+            first_line: 1,
+            literal: true,
+            env: HashMap::new(),
+            cwd: String::new(),
+        }
+    }
+}
+
+/// The steps of every job. A file that cannot be parsed is read as one script.
+pub fn jobs(text: &str, kind: DocKind) -> Vec<Vec<Step>> {
+    let repaired: Option<String>;
+    let (text, docs) = match MarkedYaml::load_from_str(text) {
+        Ok(d) => (text, Some(d)),
+        Err(e) => {
+            repaired = repair_escapes(text, &e);
+            let t = repaired.as_deref().unwrap_or(text);
+            (t, MarkedYaml::load_from_str(t).ok())
+        }
+    };
+    let Some(docs) = docs else {
+        return vec![vec![Step::plain(shell::commands_in_yaml(text))]];
+    };
+    let Some(root) = docs.first() else {
+        return Vec::new();
+    };
+    let lines: Vec<&str> = text.lines().collect();
+    let model = parse_model(root, kind, &lines);
+    let steps = |job: &Job| -> Vec<Step> {
+        let mut out = Vec::new();
+        for s in &job.steps {
+            // `shell: bash ci/wrapper.sh {0}` runs a file of its own.
+            if let Some(shell) = s.shell.as_ref().filter(|s| s.contains(' ')) {
+                out.push(Step::Run {
+                    script: shell.replace("{0}", ""),
+                    first_line: s.line,
+                    literal: false,
+                    env: all_env(&model, job, s),
+                    cwd: step_cwd(job, s),
+                });
+            }
+            out.extend(model_step(&model, job, s));
+        }
+        out
+    };
+    model.jobs.iter().map(steps).collect()
+}
+
+fn model_step(model: &Model, job: &Job, step: &StepDoc) -> Option<Step> {
+    if let Some(run) = &step.run {
+        return Some(Step::Run {
+            script: run.script.clone(),
+            first_line: run.first_line,
+            literal: run.literal,
+            env: all_env(model, job, step),
+            cwd: step_cwd(job, step),
+        });
+    }
+    let (uses, line) = step.uses.as_ref()?;
+    let dir = uses.strip_prefix("./")?;
+    Some(Step::Local {
+        dir: dir.trim_end_matches('/').to_string(),
+        inputs: step
+            .with
+            .iter()
+            .filter(|(_, v, _)| !v.contains("${{"))
+            .map(|(k, v, _)| (format!("inputs.{k}"), v.clone()))
+            .collect(),
+        line: *line,
+    })
+}
+
+/// Environment of a step. Later entries win: step, then job, then workflow.
+fn all_env(model: &Model, job: &Job, step: &StepDoc) -> HashMap<String, String> {
+    [&model.top_env, &job.env, &step.env]
+        .into_iter()
+        .flatten()
+        .cloned()
+        .collect()
+}
+
+/// Fill in `${{ inputs.X }}` and `${{ env.X }}` where they are known.
+pub fn resolve_env(env: &mut HashMap<String, String>) {
+    static REF: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"\$\{\{\s*([\w.-]+)\s*\}\}").expect("regex"));
+    let known = env.clone();
+    for v in env.values_mut().filter(|v| v.contains("${{")) {
+        *v = REF
+            .replace_all(v, |c: &regex::Captures| {
+                let value = known.get(c[1].strip_prefix("env.").unwrap_or(&c[1]));
+                value
+                    .filter(|v| !v.contains("${{"))
+                    .unwrap_or(&c[0].to_string())
+                    .clone()
+            })
+            .into_owned();
+    }
+}
+
+/// Directory a step runs in, from the top of the repository.
+fn step_cwd(job: &Job, step: &StepDoc) -> String {
+    let dir = step.cwd.as_ref().or(job.cwd.as_ref());
+    let dir = dir.map_or("", |d| d.as_str());
+    let dir = dir.trim_start_matches("${{ github.workspace }}");
+    let dir = dir.trim_start_matches("./").trim_matches('/');
+    if dir == "." || dir.contains("${{") {
+        return String::new();
+    }
+    dir.to_string()
+}
+
 fn parse_model(root: &Node, kind: DocKind, lines: &[&str]) -> Model {
     let name = get(root, "name").and_then(scalar);
     if kind == DocKind::Action {
@@ -399,6 +544,7 @@ fn parse_model(root: &Node, kind: DocKind, lines: &[&str]) -> Model {
             runs_on_line: 1,
             perms: None,
             env: Vec::new(),
+            cwd: None,
             steps,
             uses: None,
             secrets_inherit: None,
@@ -408,7 +554,16 @@ fn parse_model(root: &Node, kind: DocKind, lines: &[&str]) -> Model {
             name,
             triggers: Vec::new(),
             top_perms: None,
-            top_env: Vec::new(),
+            // Inputs are used like variables; their defaults are constants.
+            top_env: get(root, "inputs")
+                .map(|i| {
+                    let default = |n: &Node| get(n, "default").and_then(scalar);
+                    let named = entries(i).into_iter();
+                    named
+                        .filter_map(|(k, n)| Some((format!("inputs.{k}"), default(n)?)))
+                        .collect()
+                })
+                .unwrap_or_default(),
             jobs: vec![job],
             composite,
         };
@@ -433,6 +588,7 @@ fn parse_model(root: &Node, kind: DocKind, lines: &[&str]) -> Model {
                 runs_on_line: ro.map(line_of).unwrap_or_else(|| line_of(j)),
                 perms: get(j, "permissions").and_then(parse_perms),
                 env: parse_env(get(j, "env")),
+                cwd: default_cwd(j).or_else(|| default_cwd(root)),
                 steps: parse_steps(get(j, "steps"), lines),
                 uses: get(j, "uses").and_then(|u| scalar(u).map(|v| (v, line_of(u)))),
                 secrets_inherit: get(j, "secrets")
@@ -459,7 +615,19 @@ fn parse_model(root: &Node, kind: DocKind, lines: &[&str]) -> Model {
 // Rules
 // ---------------------------------------------------------------------------------------
 
-pub fn analyze(
+#[cfg(test)]
+fn analyze(
+    path: &str,
+    text: &str,
+    kind: DocKind,
+    intent: &Intent,
+    new_file: bool,
+) -> WorkflowAnalysis {
+    analyze_in(&Arc::default(), path, text, kind, intent, new_file)
+}
+
+pub fn analyze_in(
+    repo: &Arc<RepoView>,
     path: &str,
     text: &str,
     kind: DocKind,
@@ -1001,6 +1169,18 @@ pub fn analyze(
                 );
             }
 
+            if let Some(Step::Local { dir, inputs, line }) = model_step(&model, job, step) {
+                for h in ci::local_action(&dir, &inputs, repo, &mut downloads) {
+                    let mut f =
+                        Finding::new(h.rule, h.severity, h.capability, path, h.title.clone())
+                            .line(line)
+                            .context(&ctx)
+                            .evidence(&h.evidence)
+                            .key(&[&job.id, &h.title, &h.key]);
+                    f.reasons = h.reasons;
+                    out.push(f);
+                }
+            }
             let Some(run) = &step.run else { continue };
             // W5 / W9: untrusted input in the script.
             out.extend(injection_findings(
@@ -1068,15 +1248,13 @@ pub fn analyze(
                 out.push(f);
             }
             // Shell rules.
+            let mut env = all_env(&model, job, step);
+            resolve_env(&mut env);
             let shell_ctx = ShellContext {
                 sensitive_vars: sensitive.clone(),
-                // Later entries win: step, then job, then workflow.
-                env: [&model.top_env, &job.env, &step.env]
-                    .into_iter()
-                    .flatten()
-                    .filter(|(_, v)| !v.contains("${{"))
-                    .cloned()
-                    .collect(),
+                env,
+                cwd: step_cwd(job, step),
+                ..ShellContext::in_file(repo, path)
             };
             for h in shell::analyze_with(&run.script, &shell_ctx, &mut downloads) {
                 let line = if run.literal {

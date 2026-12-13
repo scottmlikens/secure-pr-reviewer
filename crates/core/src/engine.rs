@@ -4,21 +4,22 @@
 //! reported only if it exists in head and not in base (matched by its semantic key), so
 //! existing behaviour is not re-litigated on every PR and moved code does not re-alert.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::LazyLock;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::sync::{Arc, LazyLock};
 
 use regex::Regex;
 use serde::Serialize;
 
 use crate::analyzers::code::{self, When};
-use crate::analyzers::shell::{self, ShellContext};
+use crate::analyzers::shell::{self, Called, ShellContext};
 use crate::analyzers::workflow::{self, DocKind};
-use crate::analyzers::{hooks, lockfile, manifest, text};
-use crate::changeset::{BinKind, ChangeSet, ChangeStatus, Content};
+use crate::analyzers::{ci, hooks, lockfile, manifest, text};
+use crate::changeset::{BinKind, ChangeSet, ChangeStatus, Content, is_ci_entry};
 use crate::classify::{self, FileRole, classify};
 use crate::finding::{Capability, Finding, Severity, normalize_ws};
 use crate::intent::{self, Category, Intent};
 use crate::policy::Policy;
+use crate::repo::RepoView;
 
 #[derive(Debug, Clone)]
 pub struct Options {
@@ -136,24 +137,8 @@ fn when_for(role: FileRole, path: &str, promoted: bool) -> When {
     }
 }
 
-fn is_shell(path: &str, text: &str) -> bool {
-    let lower = path.to_ascii_lowercase();
-    let name = lower.rsplit('/').next().unwrap_or(&lower);
-    let ext = name.rsplit_once('.').map(|(_, e)| e).unwrap_or("");
-    matches!(ext, "sh" | "bash" | "zsh" | "ksh" | "command")
-        || (!name.contains('.')
-            && text.lines().next().is_some_and(|l| {
-                l.starts_with("#!")
-                    && ["sh", "bash", "zsh", "dash", "ksh"].iter().any(|s| {
-                        l.ends_with(s)
-                            || l.contains(&format!("/{s} "))
-                            || l.contains(&format!("env {s}"))
-                    })
-            }))
-}
-
-fn shell_file(path: &str, text: &str, when: When) -> Vec<Finding> {
-    shell::analyze(text, &ShellContext::default())
+fn shell_file(path: &str, text: &str, when: When, repo: &Arc<RepoView>) -> Vec<Finding> {
+    shell::analyze(text, &ShellContext::in_file(repo, path))
         .into_iter()
         .map(|h| {
             let mut f = Finding::new(h.rule, h.severity, h.capability, path, h.title.clone())
@@ -176,9 +161,9 @@ fn shell_file(path: &str, text: &str, when: When) -> Vec<Finding> {
         .collect()
 }
 
-fn code_or_shell(path: &str, text: &str, when: When) -> Vec<Finding> {
-    if is_shell(path, text) {
-        shell_file(path, text, when)
+fn code_or_shell(path: &str, text: &str, when: When, repo: &Arc<RepoView>) -> Vec<Finding> {
+    if shell::is_shell(path, text) {
+        shell_file(path, text, when, repo)
     } else if let Some(lang) = code::lang_for(path, text) {
         code::analyze(path, text, lang, when)
     } else {
@@ -187,12 +172,12 @@ fn code_or_shell(path: &str, text: &str, when: When) -> Vec<Finding> {
 }
 
 /// CI definitions for systems other than GitHub Actions, and scripts in CI directories.
-fn ci_script(path: &str, text: &str) -> Vec<Finding> {
+fn ci_script(path: &str, text: &str, repo: &Arc<RepoView>) -> Vec<Finding> {
     let lower = path.to_ascii_lowercase();
     if lower.ends_with(".yml") || lower.ends_with(".yaml") || lower.ends_with("jenkinsfile") {
-        return shell_file(path, &shell::commands_in_yaml(text), When::Ci);
+        return shell_file(path, &shell::commands_in_yaml(text), When::Ci, repo);
     }
-    code_or_shell(path, text, When::Ci)
+    code_or_shell(path, text, When::Ci, repo)
 }
 
 fn repo_config(path: &str, text: &str) -> Vec<Finding> {
@@ -224,27 +209,126 @@ fn repo_config(path: &str, text: &str) -> Vec<Finding> {
 }
 
 /// Findings for one version (base or head) of a non-workflow, non-lockfile text file.
-fn version_findings(path: &str, text: &str, role: FileRole, when: When) -> Vec<Finding> {
+fn version_findings(
+    path: &str,
+    text: &str,
+    role: FileRole,
+    when: When,
+    ci: &CiUse,
+    repo: &Arc<RepoView>,
+) -> Vec<Finding> {
     let mut v = text::analyze(path, text, role);
+    let code_or_shell = |when| code_or_shell(path, text, when, repo);
     match role {
         FileRole::Manifest => v.extend(manifest::analyze(path, text).findings),
-        FileRole::Hook | FileRole::BuildFile => match hooks::analyze(path, text) {
+        FileRole::Hook | FileRole::BuildFile => match hooks::analyze_in(repo, path, text) {
             Some(f) => v.extend(f),
-            None => v.extend(code_or_shell(path, text, when)),
+            None => v.extend(code_or_shell(when)),
         },
         FileRole::AgentConfig => v.extend(hooks::agent_config(path, text)),
-        FileRole::CiScript => v.extend(ci_script(path, text)),
+        FileRole::CiScript => v.extend(ci_script(path, text, repo)),
         FileRole::Source | FileRole::Test | FileRole::Vendored | FileRole::Generated => {
-            v.extend(code_or_shell(path, text, when))
+            v.extend(code_or_shell(when))
         }
         // pytest plugins and jest helpers live in fixtures/ and run with the tests.
-        FileRole::Fixture if !classify::is_data_dir(path) => {
-            v.extend(code_or_shell(path, text, When::Test))
-        }
+        FileRole::Fixture if !classify::is_data_dir(path) => v.extend(code_or_shell(When::Test)),
         FileRole::RepoConfig => v.extend(repo_config(path, text)),
         _ => {}
     }
+    v.extend(manifest::run_by_ci(repo, path, text, &ci.npm));
+    // `bash docs/notes.txt`: what a file is called says nothing about what runs it.
+    let (is_shell, lang) = (shell::is_shell(path, text), code::lang_for(path, text));
+    for with in &ci.with {
+        match code::lang_of_interpreter(with) {
+            Some(l) if lang != Some(l) => v.extend(code::analyze(path, text, l, When::Ci)),
+            None if !is_shell && (lang.is_none() || !with.is_empty()) => {
+                v.extend(shell_file(path, text, When::Ci, repo));
+            }
+            _ => {}
+        }
+    }
     v
+}
+
+/// How CI uses a changed file, when that is not clear from its name.
+#[derive(Debug, Default)]
+struct CiUse {
+    /// The CI file it is run from.
+    from: Option<String>,
+    /// Interpreters it is run with; empty when it is run directly.
+    with: BTreeSet<String>,
+    /// Scripts of a `package.json` that CI runs.
+    npm: BTreeSet<String>,
+}
+
+/// Everything CI runs after the change, by CI file.
+fn ci_runs(cs: &ChangeSet, repo: &Arc<RepoView>) -> BTreeMap<String, ci::Run> {
+    let runs = |path: &&String| {
+        // A composite action in a test directory is data unless something uses it.
+        let dir = path.rsplit_once('/').map_or("", |(d, _)| d);
+        let used = cs.local_actions.as_ref().is_none_or(|r| r.contains(dir));
+        is_ci_entry(path) && (used || !in_dirs(path, FIXTURE_DIRS))
+    };
+    repo.paths()
+        .filter(runs)
+        .filter_map(|p| Some((p.clone(), ci::follow(p, repo.get(p)?, repo))))
+        .collect()
+}
+
+/// How CI uses each changed file.
+fn ci_uses(cs: &ChangeSet, runs: &BTreeMap<String, ci::Run>) -> HashMap<String, CiUse> {
+    let changed: HashSet<&str> = cs.files.iter().map(|f| f.path.as_str()).collect();
+    let mut out: HashMap<String, CiUse> = HashMap::new();
+    for (from, run) in runs {
+        for c in &run.called {
+            let (Called::File { path, .. } | Called::Npm { path, .. }) = c;
+            if !changed.contains(path.as_str()) {
+                continue;
+            }
+            let u = out.entry(path.clone()).or_default();
+            u.from.get_or_insert_with(|| from.clone());
+            match c {
+                Called::File { with, .. } => u.with.insert(with.clone()),
+                Called::Npm { script, .. } => u.npm.insert(script.clone()),
+            };
+        }
+    }
+    out
+}
+
+/// Downloads that an unchanged CI file now runs because a file it calls has changed.
+fn changed_through_calls(
+    cs: &ChangeSet,
+    runs: &BTreeMap<String, ci::Run>,
+    old: &Arc<RepoView>,
+) -> Vec<Finding> {
+    let changed: HashSet<&str> = cs.files.iter().map(|f| f.path.as_str()).collect();
+    let mut out: Vec<Finding> = Vec::new();
+    for (path, run) in runs {
+        if changed.contains(path.as_str()) || run.hits.is_empty() {
+            continue;
+        }
+        let before = old.get(path).map(|t| ci::follow(path, t, old));
+        let before = before.unwrap_or_default();
+        let known: HashSet<&str> = before.hits.iter().map(|(_, h)| h.key.as_str()).collect();
+        for (line, h) in &run.hits {
+            if known.contains(h.key.as_str()) || out.iter().any(|f| f.key.ends_with(&h.key)) {
+                continue;
+            }
+            // Shown in the changed file, at the command that takes part.
+            let place = h.places.iter().find(|(f, _)| changed.contains(f.as_str()));
+            let (file, at) = place.map_or((path.as_str(), *line), |(f, l)| (f.as_str(), *l));
+            let mut f = Finding::new(h.rule, h.severity, h.capability, file, h.title.clone())
+                .line(at)
+                .evidence(&h.evidence)
+                .key(&["ci-call", &h.title, &h.key]);
+            f.reasons.clone_from(&h.reasons);
+            f.reasons.push(format!("run by CI from {path}:{line}"));
+            f.when = Some(When::Ci.as_str());
+            out.push(f);
+        }
+    }
+    out
 }
 
 /// The part of a finding's key that does not depend on the file, used to recognize code
@@ -291,6 +375,15 @@ pub fn analyze(cs: &ChangeSet, opts: &Options) -> Report {
         }
     }
 
+    // Files that CI runs, whatever they are called and wherever they are.
+    let (old, new) = RepoView::both(cs);
+    let ci_files = ci_runs(cs, &new);
+    let ci_used = ci_uses(cs, &ci_files);
+    let by_ci = |fc: &crate::changeset::FileChange| {
+        let used = ci_used.get(&fc.path);
+        used.is_some_and(|u| !u.with.is_empty())
+    };
+
     let roles: Vec<FileRole> = cs
         .files
         .iter()
@@ -303,6 +396,17 @@ pub fn analyze(cs: &ChangeSet, opts: &Options) -> Report {
                 )
             {
                 FileRole::Hook
+            } else if by_ci(fc) {
+                match r {
+                    FileRole::Source
+                    | FileRole::Other
+                    | FileRole::Vendored
+                    | FileRole::Generated
+                    | FileRole::Docs => FileRole::CiScript,
+                    // Still a test, whatever runs it (`when` says that CI does).
+                    FileRole::Fixture => FileRole::Test,
+                    r => r,
+                }
             } else {
                 r
             }
@@ -315,8 +419,13 @@ pub fn analyze(cs: &ChangeSet, opts: &Options) -> Report {
         .zip(&roles)
         .any(|(fc, r)| *r == FileRole::BuildFile && !in_dirs(&fc.path, FIXTURE_DIRS));
 
+    let no_use = CiUse::default();
     for (fc, &role) in cs.files.iter().zip(&roles) {
-        let when = when_for(role, &fc.path, promoted.contains(&fc.path));
+        let ci_use = ci_used.get(&fc.path).unwrap_or(&no_use);
+        let when = match role {
+            FileRole::Test if by_ci(fc) => When::Ci,
+            _ => when_for(role, &fc.path, promoted.contains(&fc.path)),
+        };
         let mut file_new: Vec<Finding> = Vec::new();
         // Binary content is judged by type, never parsed. Oversized *text* is not a
         // binary: it is reported as unanalyzed below.
@@ -340,8 +449,9 @@ pub fn analyze(cs: &ChangeSet, opts: &Options) -> Report {
         match role {
             FileRole::Workflow | FileRole::Action => {
                 let kind = if role == FileRole::Workflow { DocKind::Workflow } else { DocKind::Action };
-                file_new.extend(analyze_workflow_change(fc, kind, &intent));
-                let (n, r, b) = diff_versions(fc, |t| text::analyze(&fc.path, t, role));
+                file_new.extend(analyze_workflow_change(fc, kind, &intent, &old, &new));
+                let (n, r, b) =
+                    diff_versions(fc, (&old, &new), |t, _| text::analyze(&fc.path, t, role));
                 base_present.extend(b);
                 file_new.extend(n);
                 removed.extend(r);
@@ -366,8 +476,14 @@ pub fn analyze(cs: &ChangeSet, opts: &Options) -> Report {
                             .key(&["codeowners"]),
                     );
                 }
-                let (n, r, b) =
-                    diff_versions(fc, |t| version_findings(&fc.path, t, role, when));
+                let (mut n, r, b) = diff_versions(fc, (&old, &new), |t, repo| {
+                    version_findings(&fc.path, t, role, when, ci_use, repo)
+                });
+                if by_ci(fc) && let Some(from) = &ci_use.from {
+                    for f in &mut n {
+                        f.reasons.push(format!("run by CI from {from}"));
+                    }
+                }
                 base_present.extend(b);
                 file_new.extend(n);
                 removed.extend(r);
@@ -468,6 +584,8 @@ pub fn analyze(cs: &ChangeSet, opts: &Options) -> Report {
         });
     }
 
+    findings.extend(changed_through_calls(cs, &ci_files, &old));
+
     // Code that moved between files is not a new capability.
     let moved: HashMap<String, String> = removed
         .iter()
@@ -555,6 +673,14 @@ pub fn analyze(cs: &ChangeSet, opts: &Options) -> Report {
         ));
     }
 
+    if cs.context_cut {
+        notes.push(
+            "the repository has too many scripts to follow all of them, so a call from one file \
+             to another may have been missed"
+                .into(),
+        );
+    }
+
     // GitHub workflow lockfiles (.github/workflows/actions.lock) resolve tag references to
     // commits, so an unpinned `uses:` is not floating. TODO(week 3): when scanning through
     // the API, also check for an unchanged lockfile on the head ref.
@@ -633,20 +759,15 @@ const MOVABLE: &[&str] = &["C1", "C2", "C3", "C6", "O6", "H2", "L4"];
 /// base finding.
 fn diff_versions(
     fc: &crate::changeset::FileChange,
-    analyze: impl Fn(&str) -> Vec<Finding>,
+    (old, new): (&Arc<RepoView>, &Arc<RepoView>),
+    analyze: impl Fn(&str, &Arc<RepoView>) -> Vec<Finding>,
 ) -> (Vec<Finding>, Vec<Finding>, Vec<String>) {
-    let head = fc
-        .head
-        .as_ref()
-        .and_then(Content::text)
-        .map(&analyze)
-        .unwrap_or_default();
-    let base = fc
-        .base
-        .as_ref()
-        .and_then(Content::text)
-        .map(&analyze)
-        .unwrap_or_default();
+    let run = |content: &Option<Content>, repo| {
+        let text = content.as_ref().and_then(Content::text);
+        text.map(|t| analyze(t, repo)).unwrap_or_default()
+    };
+    let head = run(&fc.head, new);
+    let base = run(&fc.base, old);
     let base_keys: HashSet<&str> = base.iter().map(|f| f.key.as_str()).collect();
     let head_keys: HashSet<&str> = head.iter().map(|f| f.key.as_str()).collect();
     let removed = base
@@ -1080,6 +1201,8 @@ fn analyze_workflow_change(
     fc: &crate::changeset::FileChange,
     kind: DocKind,
     intent: &Intent,
+    old: &Arc<RepoView>,
+    new: &Arc<RepoView>,
 ) -> Vec<Finding> {
     let mut out = Vec::new();
     if let Some(Content::Binary { size, .. } | Content::TooLarge { size, .. }) = &fc.head {
@@ -1101,12 +1224,12 @@ fn analyze_workflow_change(
         .head
         .as_ref()
         .and_then(Content::text)
-        .map(|t| workflow::analyze(&fc.path, t, kind, intent, new_file));
+        .map(|t| workflow::analyze_in(new, &fc.path, t, kind, intent, new_file));
     let base = fc
         .base
         .as_ref()
         .and_then(Content::text)
-        .map(|t| workflow::analyze(&fc.path, t, kind, intent, false));
+        .map(|t| workflow::analyze_in(old, &fc.path, t, kind, intent, false));
 
     let base_keys: HashSet<&str> = base
         .iter()
