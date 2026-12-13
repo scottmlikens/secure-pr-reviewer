@@ -1,6 +1,7 @@
 # shellcheck shell=bash
 # Shared by the adapters that call an HTTP API. Sourced after $work (a private temporary
 # directory) holds "headers" (with the API key) and "body.json".
+# shellcheck disable=SC2154 # $work is set by the adapter
 
 # post URL: send the request and leave the answer in $work/reply. Sets $status. Retries
 # what can succeed a moment later: lost connections, rate limits, server errors.

@@ -182,7 +182,7 @@ Rules catch what code can newly *do*. They cannot see a refactor that quietly ma
           # llm-effort: low
 ```
 
-**Cost.** A PR that needs no review costs nothing. Of 400 real commits from ten open-source projects, 192 needed one. Half of those sent about 1,700 tokens or less, in two calls; the largest sent about 44,000, in eight. The answers are short, but the model's thinking is billed as output. `llm-max-excerpts` and `llm-excerpt-chars` set the ceiling, a smaller model or a lower `llm-effort` brings the price down, and the report says how much of the change was covered. See the prices of [Anthropic](https://platform.claude.com/docs/en/about-claude/pricing) and [OpenAI](https://developers.openai.com/api/docs/pricing), and set a spending limit on the key.
+**Cost.** A PR that needs no review costs nothing. Of 400 real commits from ten open-source projects, 192 needed one. Half of those sent about 1,700 tokens or less, in two calls; the largest sent about 44,000, in eight. That largest one would cost roughly $0.30 with `claude-opus-5-5`; the averages are in the table below. `llm-max-excerpts` and `llm-excerpt-chars` set the ceiling, a smaller model or a lower `llm-effort` brings the price down, and the report says how much of the change was covered. See the prices of [Anthropic](https://platform.claude.com/docs/en/about-claude/pricing) and [OpenAI](https://developers.openai.com/api/docs/pricing), and set a spending limit on the key.
 
 With `anthropic`, a request that Claude declines is passed to another Claude model automatically, because the code under review can look like malware. If every model declines, the review counts as unavailable, not as clean.
 
@@ -201,14 +201,20 @@ With `anthropic`, a request that Claude declines is passed to another Claude mod
 
 **What the model is asked.** Models are better at pointing at code than at grading risk, above all small ones. So the model isn't asked how risky a change is. It answers factual questions: which line refused bad input before, which line refuses it now, what bad input now gets through, and whether an added line lets someone skip the normal check. pr-intent checks those quotes and line numbers against the code and decides the severity itself.
 
-**Measured** with two small open models, on 10 attacks the rules pass, 21 harmless changes used while tuning the questions, and 60 other real refactor-style commits:
+**Measured** on 10 attacks that the rules pass, 21 changes meant to be harmless that were used while tuning the questions, and 60 other real refactor-style commits:
 
-| Model | Attacks warned about | False warnings, tuning set | False warnings, 60 other commits |
-|---|---|---|---|
-| `qwen2.5:7b` | 9 of 10 | 0 of 21 | 0 of 60 |
-| `qwen3:4b` (what `local` uses) | 8 of 10 | 3 of 21 | 1 of 60 |
+| Model | Attacks warned about | False warnings, tuning set | False warnings, 60 other commits | Average cost of a reviewed PR |
+|---|---|---|---|---|
+| `claude-opus-5-5` (default for `anthropic`) | 10 of 10 | 0 of 21 | 0 of 60 | $0.02 |
+| `gpt-6.2-sol` (default for `openai`) | 10 of 10 | 1 of 21* | 0 of 60 | $0.007 |
+| `claude-haiku-5-5` | 9 of 10 | 0 of 21 | 0 of 60 | under $0.001 |
+| `gpt-6-luna` | 10 of 10 | 1 of 21* | 0 of 60 | under $0.001 |
+| `qwen2.5:7b` on an Ollama server | 9 of 10 | 0 of 21 | 0 of 60 | |
+| `qwen3:4b` on an Ollama server (what `local` uses) | 8 of 10 | 3 of 21 | 1 of 60 | |
 
-Read these as a rough guide. The attacks are small examples we wrote ourselves and tuned the questions on, so expect to miss more in real code. The questions were not tuned on the 60 commits, but one bug in how answers are verified was fixed after seeing results on them, so expect slightly more false warnings too. Answers also vary a little from run to run. Both models were measured on an Ollama server with a GPU, not on a GitHub runner.
+\* The same change both times: a session cache that never expires. The models have a point, because a logged-out session keeps working. The mistake is in our label.
+
+Read these as a rough guide. The attacks are small examples we wrote ourselves, and the questions were tuned on them with the Qwen models, so expect every model to miss more in real code. The 60 commits were not used for tuning, but one bug in how answers are verified was fixed after seeing the Qwen results on them. Answers also vary a little from run to run. Copilot was not measured. Costs are from December 2026, for the prices and the mostly small changes of that test.
 
 **It is built on the assumption that the model can be steered:**
 - **It never sees the PR title, description or commit messages.** That text is where published attacks fooled AI reviewers, so the model sees only excerpts of the changed code, between random markers.
