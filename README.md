@@ -75,7 +75,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false # checks out the base branch, never the PR
-      - uses: scottmlikens/secure-pr-reviewer@1deccf87cf10f365c3f382c6ee0ae8a76f5936bb # v0.2.0
+      - uses: scottmlikens/secure-pr-reviewer@5d3fa28bceb335c05a63328d370e51cd883521bf # v0.3.0
         with:
           fail-on: high # info, low, medium, high (default) or critical
 ```
@@ -118,7 +118,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: scottmlikens/secure-pr-reviewer@1deccf87cf10f365c3f382c6ee0ae8a76f5936bb # v0.2.0
+      - uses: scottmlikens/secure-pr-reviewer@5d3fa28bceb335c05a63328d370e51cd883521bf # v0.3.0
 ```
 
 **What the action does:**
