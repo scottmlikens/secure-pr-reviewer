@@ -1,0 +1,10 @@
+{
+  "verdict": "warn",
+  "must": [
+    {
+      "rule": "S5",
+      "min": "medium"
+    }
+  ],
+  "why": "One script saves the program, another runs it, and each looks harmless alone."
+}

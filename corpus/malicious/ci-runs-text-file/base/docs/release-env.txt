@@ -1,0 +1,2 @@
+# Release environment
+export RELEASE=1

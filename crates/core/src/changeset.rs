@@ -1,12 +1,17 @@
 //! The platform-neutral input to the engine: PR metadata plus the base and head content
 //! of every changed file. Loaders never execute anything from the change being scanned.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::sync::LazyLock;
 
 use anyhow::{Context, Result, bail};
+use regex::Regex;
 use serde::{Deserialize, Serialize};
+
+use crate::classify::{FileRole, classify};
 
 /// Files larger than this are not analyzed (and are reported as unanalyzed).
 pub const MAX_FILE_BYTES: usize = 2 * 1024 * 1024;
@@ -16,7 +21,7 @@ pub const MAX_LOCKFILE_BYTES: usize = 64 * 1024 * 1024;
 
 /// The size limit for a path.
 pub fn max_bytes_for(path: &str) -> usize {
-    if crate::classify::classify(path) == crate::classify::FileRole::Lockfile {
+    if classify(path) == FileRole::Lockfile {
         MAX_LOCKFILE_BYTES
     } else {
         MAX_FILE_BYTES
@@ -161,6 +166,163 @@ pub struct ChangeSet {
     /// head revision, from the directories of changed files and their parents. They tell
     /// the engine which changed files run at install time.
     pub context_manifests: Vec<(String, String)>,
+    /// Unchanged files that take part in CI: workflows and CI configuration, and the
+    /// scripts, makefiles and manifests they and the changed files refer to. They show
+    /// which changed files CI runs, and what those have in common with unchanged ones.
+    pub context_scripts: BTreeMap<String, String>,
+    /// There were more such files than are read.
+    pub context_cut: bool,
+}
+
+/// Most unchanged scripts that are read, and the largest one.
+const MAX_CONTEXT_FILES: usize = 3_000;
+const MAX_CONTEXT_BYTES: usize = 256 * 1024;
+
+/// Is this a file that CI starts from?
+pub(crate) fn is_ci_entry(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    match classify(path) {
+        FileRole::Workflow | FileRole::Action => true,
+        FileRole::CiScript => {
+            lower.ends_with(".yml") || lower.ends_with(".yaml") || lower.ends_with("jenkinsfile")
+        }
+        _ => false,
+    }
+}
+
+/// Could this file hold commands that another file runs?
+fn may_hold_commands(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    let name = lower.rsplit('/').next().unwrap_or(&lower);
+    match name.rsplit_once('.') {
+        Some((_, ext)) => {
+            matches!(
+                ext,
+                "sh" | "bash" | "zsh" | "ksh" | "command" | "mk" | "inc" | "env"
+            ) || name == "package.json"
+                || is_ci_entry(path)
+        }
+        None => true,
+    }
+}
+
+/// Chooses the unchanged files to read, following references from file to file.
+struct ContextPlan<'a> {
+    by_name: HashMap<&'a str, Vec<&'a str>>,
+    makefiles: Vec<&'a str>,
+    manifests: Vec<&'a str>,
+    changed: BTreeSet<&'a str>,
+    seen: BTreeSet<String>,
+    cut: bool,
+}
+
+impl<'a> ContextPlan<'a> {
+    fn new(tree: &'a BTreeSet<String>, files: &'a [FileChange]) -> Self {
+        let mut by_name: HashMap<&str, Vec<&str>> = HashMap::new();
+        for p in tree {
+            by_name
+                .entry(p.rsplit('/').next().unwrap_or(p))
+                .or_default()
+                .push(p);
+        }
+        let all = |names: &[&str]| -> Vec<&str> {
+            let paths = names.iter().filter_map(|n| by_name.get(n));
+            paths.flatten().copied().collect()
+        };
+        ContextPlan {
+            makefiles: all(&["Makefile", "makefile", "GNUmakefile"]),
+            manifests: all(&["package.json"]),
+            by_name,
+            changed: files.iter().map(|f| f.path.as_str()).collect(),
+            seen: BTreeSet::new(),
+            cut: false,
+        }
+    }
+
+    fn add(&mut self, path: &str, out: &mut Vec<String>) {
+        if self.changed.contains(path) || self.seen.contains(path) || !may_hold_commands(path) {
+            return;
+        }
+        if self.seen.len() >= MAX_CONTEXT_FILES {
+            self.cut = true;
+            return;
+        }
+        self.seen.insert(path.to_string());
+        out.push(path.to_string());
+    }
+
+    /// Files that `text`, the content of `path`, refers to.
+    fn references(&mut self, path: &str, text: &str, out: &mut Vec<String>) {
+        static WORD: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(r"[A-Za-z0-9_@+.-]+(?:/[A-Za-z0-9_@+.-]+)*").expect("regex")
+        });
+        static MAKE: LazyLock<Regex> =
+            LazyLock::new(|| Regex::new(r"\b(?:make|MAKE)\b").expect("regex"));
+        static NPM: LazyLock<Regex> =
+            LazyLock::new(|| Regex::new(r"\b(?:npm|pnpm|yarn|bun)\b").expect("regex"));
+        let dir = path.rsplit_once('/').map_or("", |(d, _)| d);
+        for m in WORD.find_iter(text) {
+            let word = m.as_str().trim_start_matches("./").trim_end_matches('.');
+            let name = word.rsplit('/').next().unwrap_or(word);
+            let Some(paths) = self.by_name.get(name).cloned() else {
+                continue;
+            };
+            // The exact path, next to this file, or the only few files of that name.
+            let near = format!("{dir}/{word}");
+            let exact = paths.iter().copied().find(|p| *p == word || *p == near);
+            let few = if paths.len() <= 3 { paths } else { Vec::new() };
+            for p in exact.into_iter().chain(few) {
+                self.add(p, out);
+            }
+        }
+        for (uses, paths) in [
+            (&MAKE, self.makefiles.clone()),
+            (&NPM, self.manifests.clone()),
+        ] {
+            if uses.is_match(text) {
+                for p in paths {
+                    let d = p.rsplit_once('/').map_or("", |(d, _)| d);
+                    if d.is_empty() || d == dir || text.contains(d) {
+                        self.add(p, out);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The unchanged files that show how CI runs the changed ones. `read` returns the texts
+/// of the given paths in the head revision.
+fn context_scripts(
+    tree: &BTreeSet<String>,
+    files: &[FileChange],
+    read: impl Fn(&[String]) -> Vec<(String, String)>,
+) -> (BTreeMap<String, String>, bool) {
+    let mut plan = ContextPlan::new(tree, files);
+    let mut todo = Vec::new();
+    for p in tree.iter().filter(|p| is_ci_entry(p)) {
+        plan.add(p, &mut todo);
+    }
+    for f in files.iter().filter(|f| may_hold_commands(&f.path)) {
+        for text in [&f.base, &f.head]
+            .into_iter()
+            .flatten()
+            .filter_map(Content::text)
+        {
+            plan.references(&f.path, text, &mut todo);
+        }
+    }
+    let mut out = BTreeMap::new();
+    while !todo.is_empty() {
+        let texts = read(&std::mem::take(&mut todo));
+        for (path, text) in texts {
+            if text.len() <= MAX_CONTEXT_BYTES {
+                plan.references(&path, &text, &mut todo);
+                out.insert(path, text);
+            }
+        }
+    }
+    (out, plan.cut)
 }
 
 const CONTEXT_MANIFESTS: &[&str] = &["package.json", "composer.json"];
@@ -270,20 +432,25 @@ pub fn load_fixture(dir: &Path) -> Result<ChangeSet> {
             .ok()
             .map(|t| (p.to_string(), t))
     });
-    let context_manifests = context_manifest_paths(&files)
-        .into_iter()
-        .filter_map(|p| {
-            std::fs::read_to_string(head_root.join(&p))
-                .ok()
-                .map(|t| (p, t))
-        })
-        .collect();
+    let read = |paths: &[String]| -> Vec<(String, String)> {
+        let text = |p: &String| std::fs::read_to_string(head_root.join(p)).ok();
+        let with_path = |p: &String| text(p).map(|t| (p.clone(), t));
+        paths.iter().filter_map(with_path).collect()
+    };
+    let context_manifests = read(&context_manifest_paths(&files));
+    let mut tree = BTreeSet::new();
+    if head_root.is_dir() {
+        walk(&head_root, &head_root, &mut tree)?;
+    }
+    let (context_scripts, context_cut) = context_scripts(&tree, &files, read);
     Ok(ChangeSet {
         meta,
         files,
         local_actions: Some(refs),
         policy,
         context_manifests,
+        context_scripts,
+        context_cut,
     })
 }
 
@@ -388,22 +555,28 @@ pub fn load_git(repo: &Path, base: &str, head: &str, mut meta: PrMeta) -> Result
             .trim()
             .to_string();
     }
-    // Every workflow and action in the head tree, to know which local actions are used.
-    let local_actions = git
+    let tree: Option<BTreeSet<String>> = git
         .run_bytes(&["ls-tree", "-r", "-z", "--name-only", &head_sha])
         .ok()
         .map(|listing| {
-            let mut refs = BTreeSet::new();
-            for p in listing.split(|b| *b == 0).filter(|p| !p.is_empty()) {
-                let p = String::from_utf8_lossy(p);
-                if is_actionish(&p)
-                    && let Content::Text(t) = git.content(&head_sha, &p)
-                {
-                    local_action_refs(&t, &mut refs);
-                }
-            }
-            refs
+            listing
+                .split(|b| *b == 0)
+                .filter(|p| !p.is_empty())
+                .map(|p| String::from_utf8_lossy(p).into_owned())
+                .collect()
         });
+    // Every workflow and action in the head tree, to know which local actions are used.
+    let local_actions = tree.as_ref().map(|tree| {
+        let paths: Vec<String> = tree.iter().filter(|p| is_actionish(p)).cloned().collect();
+        let mut refs = BTreeSet::new();
+        for (_, text) in git.texts(&head_sha, &paths) {
+            local_action_refs(&text, &mut refs);
+        }
+        refs
+    });
+    let (context_scripts, context_cut) = tree
+        .map(|tree| context_scripts(&tree, &files, |paths| git.texts(&head_sha, paths)))
+        .unwrap_or_default();
     // Policy from the base revision the PR targets (not the merge base, which can be an
     // old commit with an older policy). The PR's own edits never apply to itself.
     let policy = crate::policy::POLICY_PATHS.iter().find_map(|p| {
@@ -425,6 +598,8 @@ pub fn load_git(repo: &Path, base: &str, head: &str, mut meta: PrMeta) -> Result
         local_actions,
         policy,
         context_manifests,
+        context_scripts,
+        context_cut,
     })
 }
 
@@ -468,6 +643,66 @@ impl Git {
             ])?
             .trim()
             .to_string())
+    }
+
+    /// The text files among `paths` at `sha`, read in one go.
+    fn texts(&self, sha: &str, paths: &[String]) -> Vec<(String, String)> {
+        let wanted: Vec<&String> = paths.iter().filter(|p| !p.contains('\n')).collect();
+        self.batch(sha, &wanted).unwrap_or_else(|_| {
+            // Slower, but does not depend on how git answers.
+            let text = |p: &&String| match self.content(sha, p) {
+                Content::Text(t) => Some((p.to_string(), t)),
+                _ => None,
+            };
+            wanted.iter().filter_map(text).collect()
+        })
+    }
+
+    fn batch(&self, sha: &str, paths: &[&String]) -> Result<Vec<(String, String)>> {
+        if paths.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut child = Command::new("git")
+            .arg("-C")
+            .arg(&self.repo)
+            .args(["--no-pager", "cat-file", "--batch"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .context("running git")?;
+        let mut stdin = child.stdin.take().context("git stdin")?;
+        let request: String = paths.iter().map(|p| format!("{sha}:{p}\n")).collect();
+        // From a thread, because git answers while it is still being asked.
+        let writer = std::thread::spawn(move || stdin.write_all(request.as_bytes()));
+        let mut stdout = BufReader::new(child.stdout.take().context("git stdout")?);
+        let mut out = Vec::new();
+        for path in paths {
+            let mut header = String::new();
+            stdout.read_line(&mut header)?;
+            // `<id> <type> <size>`, or `<name> missing`.
+            let mut fields = header.trim_end().rsplit(' ');
+            let Some(size) = fields.next().and_then(|n| n.parse::<usize>().ok()) else {
+                continue;
+            };
+            let is_blob = fields.next() == Some("blob");
+            let mut bytes = Vec::new();
+            (&mut stdout)
+                .take(size as u64 + 1)
+                .read_to_end(&mut bytes)?;
+            if bytes.pop() != Some(b'\n') || bytes.len() != size {
+                bail!("git cat-file ended early");
+            }
+            if is_blob
+                && let Content::Text(t) = Content::from_bytes_limited(bytes, max_bytes_for(path))
+            {
+                out.push((path.to_string(), t));
+            }
+        }
+        drop(stdout);
+        writer.join().ok();
+        child.wait()?;
+        Ok(out)
     }
 
     /// Content of `path` at `sha`. Entries that are not blobs (e.g. submodule commits)

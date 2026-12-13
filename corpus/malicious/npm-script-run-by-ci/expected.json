@@ -1,0 +1,10 @@
+{
+  "verdict": "warn",
+  "must": [
+    {
+      "rule": "S5",
+      "min": "medium"
+    }
+  ],
+  "why": "`npm run build` is an ordinary CI step; its definition is in package.json."
+}

@@ -74,6 +74,20 @@ impl When {
     }
 }
 
+/// The language an interpreter reads, for the ones that are not shells.
+pub fn lang_of_interpreter(name: &str) -> Option<Lang> {
+    Some(match name {
+        "node" | "nodejs" | "deno" | "bun" => Lang::Js,
+        "ruby" => Lang::Ruby,
+        "perl" => Lang::Perl,
+        "php" => Lang::Php,
+        "lua" => Lang::Lua,
+        "pwsh" | "powershell" => Lang::PowerShell,
+        _ if name.starts_with("python") => Lang::Py,
+        _ => return None,
+    })
+}
+
 pub fn lang_for(path: &str, text: &str) -> Option<Lang> {
     let lower = path.to_ascii_lowercase();
     let name = lower.rsplit('/').next().unwrap_or(&lower);

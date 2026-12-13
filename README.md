@@ -281,7 +281,9 @@ Exit codes:
 | **W10** | A docs/lint/label-sounding workflow that gains privileged capabilities. |
 | **W11** | Security controls removed or made non-blocking; CODEOWNERS changes; wrapper checksums removed. |
 
-Downloads are followed through variables, functions, renames and unpacked archives, and across the steps of a job, the `RUN` lines of a Dockerfile and the recipes of a makefile. A program that is only made executable or put on `PATH` counts as run. Moving to another version at the same address is not reported. A pinned hash does not lower the severity: whoever wrote the PR also wrote the hash.
+**What CI runs counts as CI code, whatever it is called and wherever it is.** pr-intent follows every workflow and CI configuration into the scripts, local actions, `make` targets and `npm run` scripts it calls, with their arguments. A script that CI runs is judged like the workflow itself, also when the PR changes only the script, or when the commands are in a `.txt` file.
+
+Downloads are followed the same way, through variables, functions, renames and unpacked archives, and across the steps of a job, the `RUN` lines of a Dockerfile and the recipes of a makefile. It does not matter which file downloads a program and which one runs it. A program that is only made executable or put on `PATH` counts as run. Moving to another version at the same address is not reported. A pinned hash does not lower the severity: whoever wrote the PR also wrote the hash.
 
 **Source code** (JS/TS, Python, Go, Rust, Ruby, PHP, JVM, C-family, Lua, PowerShell, Perl)
 
@@ -404,7 +406,7 @@ A PR check gates **merges**. It cannot stop code that runs **before** review:
 - workflows triggered by pushing a branch, as in the HashiCorp Vault probe;
 - a PR's own CI on same-repo branches.
 
-Those need platform controls: push rulesets on `.github/workflows/**`, OIDC trust bound to `job_workflow_ref`, environments, and restricted runner groups. It does not connect a download in one file to a program run from another file. It also cannot see artifacts that differ from source (release tarballs, registry-only payloads) or retargeted tags in other repositories. See [RESEARCH.md §1.5 and §5.6](RESEARCH.md).
+Those need platform controls: push rulesets on `.github/workflows/**`, OIDC trust bound to `job_workflow_ref`, environments, and restricted runner groups. It follows calls between shell scripts, makefiles, npm scripts and local composite actions, but not those made from inside Python, JavaScript or other programs, and not files passed from one job to another. It also cannot see artifacts that differ from source (release tarballs, registry-only payloads) or retargeted tags in other repositories. See [RESEARCH.md §1.5 and §5.6](RESEARCH.md).
 
 ## Development
 
