@@ -182,7 +182,7 @@ Rules catch what code can newly *do*. They cannot see a refactor that quietly ma
           # llm-effort: low
 ```
 
-**Cost.** A PR that needs no review costs nothing. Of 400 real commits from ten open-source projects, 192 needed one. Half of those sent about 1,700 tokens or less, in two calls; the largest sent about 44,000, in eight. That largest one would cost roughly $0.30 with `claude-opus-5-5`; the averages are in the table below. `llm-max-excerpts` and `llm-excerpt-chars` set the ceiling, a smaller model or a lower `llm-effort` brings the price down, and the report says how much of the change was covered. See the prices of [Anthropic](https://platform.claude.com/docs/en/about-claude/pricing) and [OpenAI](https://developers.openai.com/api/docs/pricing), and set a spending limit on the key.
+**Cost.** A PR that needs no review costs nothing. Of 400 real commits from ten open-source projects, 117 needed one. Half of those sent about 700 tokens or less, in one call; the largest sent about 44,000, in eight. That largest one would cost roughly $0.30 with `claude-opus-5-5`; the averages are in the table below. `llm-max-excerpts` and `llm-excerpt-chars` set the ceiling, a smaller model or a lower `llm-effort` brings the price down, and the report says how much of the change was covered. See the prices of [Anthropic](https://platform.claude.com/docs/en/about-claude/pricing) and [OpenAI](https://developers.openai.com/api/docs/pricing), and set a spending limit on the key.
 
 With `anthropic`, a request that Claude declines is passed to another Claude model automatically, because the code under review can look like malware. If every model declines, the review counts as unavailable, not as clean.
 
@@ -221,7 +221,7 @@ Read these as a rough guide. The attacks are small examples we wrote ourselves, 
 - **It has no tools and no secrets.** Copilot runs with no tools, MCP servers, repository instructions or extra environment; the other adapters send only the prompt, and the API key goes to the provider and nowhere else.
 - **It can only raise the result.** On its own it can reach WARN at most. HIGH needs a rule finding on the same lines. Claims that do not match the code are hidden (visible with `--show-info`).
 - **A review that cannot run is reported** (A0, medium), never counted as clean.
-- **Many PRs skip it.** In `auto` mode it runs only when a PR touches code that runs automatically, changes code under a `docs`/`style`/`refactor`/`test`/`chore`/`deps` title, or already has rule findings.
+- **Many PRs skip it.** In `auto` mode it runs only when a PR touches code that runs automatically, changes code under a `docs`/`style`/`refactor`/`test`/`chore`/`deps` title, or already has rule findings. Tests are never sent, and neither is a change to comments, blank lines, version numbers or pinned hashes alone: there is nothing in those for the model to judge.
 
 pr-intent itself makes no network calls. Models are reached through small adapter scripts ([`action/llm/`](action/llm/)).
 

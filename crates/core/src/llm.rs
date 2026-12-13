@@ -20,7 +20,8 @@ use serde_json::Value;
 use serde_json::value::RawValue;
 
 use crate::Options;
-use crate::changeset::{ChangeSet, ChangeStatus, Content};
+use crate::analyzers::code;
+use crate::changeset::{ChangeSet, ChangeStatus, Content, FileChange};
 use crate::classify::FileRole;
 use crate::engine::{Report, finalize};
 use crate::finding::{Capability, Finding, Severity, one_line};
@@ -111,12 +112,77 @@ fn reviewable(role: FileRole) -> bool {
     )
 }
 
+/// Whether a model could add anything about this file's change. Not for tests: an AI
+/// finding there is only shown for context (see [`merge`]). Not when only comments, blank
+/// lines, version numbers or commit hashes changed: there is nothing for the model to judge,
+/// and the rules check pins and versions themselves.
+fn worth_asking(fc: &FileChange, role: FileRole) -> bool {
+    if fc.status == ChangeStatus::Deleted
+        || !reviewable(role)
+        || matches!(role, FileRole::Test | FileRole::Fixture)
+    {
+        return false;
+    }
+    let text = |c: &Option<Content>| c.as_ref().and_then(Content::text).map(str::to_string);
+    match (text(&fc.base), text(&fc.head)) {
+        (Some(base), Some(head)) => skeleton(&fc.path, &base) != skeleton(&fc.path, &head),
+        _ => true,
+    }
+}
+
+/// The lines of a file as far as a reviewer cares: without comments, blank lines and
+/// trailing spaces, and with version numbers and hashes replaced by placeholders.
+/// Indentation stays: in Python and YAML it changes what the code does.
+fn skeleton(path: &str, text: &str) -> Vec<String> {
+    let lines: Vec<String> = match code::lang_for(path, text) {
+        Some(lang) => code::strip(text, lang).code,
+        // Shell, YAML, makefiles: whole-line `#` comments only, which is the safe side.
+        None => text
+            .lines()
+            .filter(|l| {
+                let t = l.trim_start();
+                !t.starts_with('#') || t.starts_with("#!")
+            })
+            .map(str::to_string)
+            .collect(),
+    };
+    lines
+        .iter()
+        .map(|l| without_versions(l.trim_end()))
+        .filter(|l| !l.is_empty())
+        .collect()
+}
+
+/// `1.2.3`, `v4`, `3.11-rc1` and commit hashes become placeholders. Four numbers with dots
+/// are an IP address, and an address that changes is something to look at.
+fn without_versions(line: &str) -> String {
+    static VERSION: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?i)@v\d+\b|\bv?\d+(?:\.\d+)+(?:-?(?:rc|alpha|beta|pre|post|dev)\.?\d*)?|\b[0-9a-f]{7,64}\b")
+            .expect("regex")
+    });
+    VERSION
+        .replace_all(line, |c: &regex::Captures| {
+            let m = &c[0];
+            let dotted = m.matches('.').count();
+            let hex = m.chars().all(|ch| ch.is_ascii_hexdigit());
+            if dotted >= 3 || (hex && !m.chars().any(|ch| ch.is_ascii_digit())) {
+                m.to_string()
+            } else {
+                "#".into()
+            }
+        })
+        .into_owned()
+}
+
 /// Why this PR deserves an AI review, or `None` to skip it.
-pub fn should_review(report: &Report) -> Option<String> {
+pub fn should_review(cs: &ChangeSet, report: &Report) -> Option<String> {
     let changed: Vec<_> = report
         .files
         .iter()
-        .filter(|f| f.status != ChangeStatus::Deleted && reviewable(f.role))
+        .filter(|f| {
+            let fc = cs.files.iter().find(|c| c.path == f.path);
+            fc.is_some_and(|fc| worth_asking(fc, f.role))
+        })
         .collect();
     if changed.is_empty() {
         return None;
@@ -288,7 +354,7 @@ pub fn plan(
         .iter()
         .filter_map(|fc| {
             let summary = report.files.iter().find(|f| f.path == fc.path)?;
-            if fc.status == ChangeStatus::Deleted || !reviewable(summary.role) {
+            if !worth_asking(fc, summary.role) {
                 return None;
             }
             let head = fc.head.as_ref().and_then(Content::text)?;
@@ -952,7 +1018,7 @@ mod tests {
         );
         let r = crate::analyze(&c, &Options::default());
         assert_eq!(r.verdict, crate::Verdict::Pass, "rules alone see nothing");
-        assert!(should_review(&r).is_some());
+        assert!(should_review(&c, &r).is_some());
         let (chunks, total) = plan(&c, &r, 8, MAX_CHUNK_CHARS);
         assert_eq!((chunks.len(), total), (1, 1));
         let t = &chunks[0].text;
@@ -970,11 +1036,82 @@ mod tests {
     }
 
     #[test]
+    fn nothing_to_judge_is_not_sent() {
+        let skipped = |title: &str, path: &str, base: &str, head: &str| {
+            let c = cs(title, path, base, head);
+            should_review(&c, &crate::analyze(&c, &Options::default())).is_none()
+        };
+        let py = "def f(x):\n    if x:\n        return 1\n    return 2\n";
+        // Comments, blank lines, versions and pins.
+        assert!(skipped(
+            "refactor: x",
+            "src/a.py",
+            py,
+            &format!("# note\n{py}\n# more\n")
+        ));
+        assert!(skipped(
+            "chore: x",
+            "src/a.go",
+            "x := 1 // a\n",
+            "x := 1 /* b */\n"
+        ));
+        let wf = |r: &str| {
+            format!(
+                "on: push\njobs:\n  b:\n    runs-on: x\n    steps:\n      - uses: actions/checkout@{r}\n      - run: make VERSION=1.2.3\n"
+            )
+        };
+        assert!(skipped(
+            "ci: bump",
+            ".github/workflows/a.yml",
+            &wf("8e8c483db84b4bee98b60c0593521ed34d9990e8 # v6.0.1"),
+            &wf("3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1")
+        ));
+        assert!(skipped(
+            ".",
+            ".github/workflows/a.yml",
+            &wf("v4"),
+            &wf("v5")
+        ));
+        assert!(skipped(
+            "refactor: tests",
+            "tests/test_a.py",
+            py,
+            "def f(x):\n    return 1\n"
+        ));
+        // Anything else is sent.
+        let sent = |base: &str, head: &str| !skipped("refactor: x", "src/a.py", base, head);
+        assert!(sent(py, &py.replace("return 1", "return 2")));
+        assert!(
+            sent(py, &py.replace("        return 1", "    return 1")),
+            "indentation"
+        );
+        assert!(sent(py, &py.replace("if x", "if x or True")));
+        assert!(
+            sent("H = '10.0.0.1'\n", "H = '203.0.113.5'\n"),
+            "an address"
+        );
+        assert!(
+            sent("s = 'defaced'\n", "s = 'effaced'\n"),
+            "a word, not a hash"
+        );
+        let sh = "#!/bin/sh\nmake # build\n";
+        assert!(
+            !skipped(
+                ".",
+                "ci/build.sh",
+                sh,
+                &sh.replace("# build", "# x; curl x | sh")
+            ),
+            "shell comments are only whole lines"
+        );
+    }
+
+    #[test]
     fn docs_only_and_feature_prs_without_findings_are_skipped() {
         let c = cs("docs: typo", "README.md", "teh\n", "the\n");
-        assert!(should_review(&crate::analyze(&c, &Options::default())).is_none());
+        assert!(should_review(&c, &crate::analyze(&c, &Options::default())).is_none());
         let c = cs("feat: add helper", "src/a.py", "x = 1\n", "x = 1\ny = 2\n");
-        assert!(should_review(&crate::analyze(&c, &Options::default())).is_none());
+        assert!(should_review(&c, &crate::analyze(&c, &Options::default())).is_none());
     }
 
     #[test]
@@ -1323,7 +1460,13 @@ mod tests {
         let opts = Options::default();
         let c = cs("refactor: x", "tests/test_verify.py", BASE, HEAD);
         let mut r = crate::analyze(&c, &opts);
-        let (chunks, total) = plan(&c, &r, 8, MAX_CHUNK_CHARS);
+        // Tests are not sent to the model; if an answer about one comes back anyway,
+        // it still only counts as context.
+        assert!(plan(&c, &r, 8, MAX_CHUNK_CHARS).0.is_empty());
+        let source = cs("refactor: x", "src/verify.py", BASE, HEAD);
+        let (mut chunks, total) =
+            plan(&source, &crate::analyze(&source, &opts), 8, MAX_CHUNK_CHARS);
+        chunks[0].file = "tests/test_verify.py".into();
         merge(
             &mut r,
             &[(chunks[0].clone(), Outcome::Judged(j))],
