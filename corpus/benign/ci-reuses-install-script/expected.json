@@ -1,0 +1,7 @@
+{
+  "verdict": "pass",
+  "must_not": [
+    "S5"
+  ],
+  "why": "The install script is unchanged. Calling it from another step adds nothing new to it."
+}

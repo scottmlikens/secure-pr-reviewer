@@ -1,0 +1,10 @@
+{
+  "verdict": "warn",
+  "must": [
+    {
+      "rule": "S5",
+      "min": "medium"
+    }
+  ],
+  "why": "The helper is old and innocent. What it is told to fetch is new."
+}

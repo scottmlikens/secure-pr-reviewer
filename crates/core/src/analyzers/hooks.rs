@@ -5,7 +5,7 @@
 //! through the code analyzer instead; [`when_for`] tells it when they run.
 
 use std::collections::HashMap;
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 
 use regex::Regex;
 use serde_json::Value;
@@ -14,6 +14,7 @@ use crate::analyzers::code::{self, Lang, When};
 use crate::analyzers::manifest;
 use crate::analyzers::shell::{self, Downloads, ShellContext};
 use crate::finding::{Capability, Finding, Severity};
+use crate::repo::RepoView;
 
 /// When a hook or build file runs, from its path.
 pub fn when_for(path: &str) -> When {
@@ -116,7 +117,12 @@ pub fn parse_jsonc(text: &str) -> Option<Value> {
 
 /// Analyze a hook or build file that is not ordinary source code. Returns `None` when no
 /// dedicated handler applies and the file should go through the code or shell analyzer.
-pub fn analyze(path: &str, text: &str) -> Option<Vec<Finding>> {
+#[cfg(test)]
+fn analyze(path: &str, text: &str) -> Option<Vec<Finding>> {
+    analyze_in(&Arc::default(), path, text)
+}
+
+pub fn analyze_in(repo: &Arc<RepoView>, path: &str, text: &str) -> Option<Vec<Finding>> {
     let lower = path.to_ascii_lowercase();
     let name = lower.rsplit('/').next().unwrap_or(&lower).to_string();
     let when = when_for(path);
@@ -127,13 +133,13 @@ pub fn analyze(path: &str, text: &str) -> Option<Vec<Finding>> {
         || name.ends_with(".dockerfile")
         || name.starts_with("dockerfile.")
     {
-        dockerfile(path, text, when, &mut out);
+        dockerfile(path, text, when, repo, &mut out);
     } else if matches!(
         name.as_str(),
         "makefile" | "gnumakefile" | "makefile.am" | "makefile.in"
     ) || name.ends_with(".mk")
     {
-        makefile(path, text, when, &mut out);
+        makefile(path, text, when, repo, &mut out);
     } else if matches!(name.as_str(), "configure" | "configure.ac" | "configure.in")
         || name.ends_with(".m4")
     {
@@ -142,7 +148,7 @@ pub fn analyze(path: &str, text: &str) -> Option<Vec<Finding>> {
     } else if name == "cmakelists.txt" || name.ends_with(".cmake") {
         cmake(path, text, when, &mut out);
     } else if matches!(name.as_str(), "justfile" | "taskfile.yml" | "taskfile.yaml") {
-        recipes(path, text, when, &mut out);
+        recipes(path, text, when, repo, &mut out);
     } else if name.ends_with(".pth") {
         pth(path, text, &mut out);
     } else if name == "binding.gyp" {
@@ -201,9 +207,9 @@ static DOCKER_VAR: LazyLock<Regex> = LazyLock::new(|| {
 static DOCKER_HEREDOC: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"<<-?["']?([A-Za-z_][A-Za-z0-9_]*)"#).expect("regex"));
 
-fn dockerfile(path: &str, text: &str, when: When, out: &mut Vec<Finding>) {
+fn dockerfile(path: &str, text: &str, when: When, repo: &Arc<RepoView>, out: &mut Vec<Finding>) {
     let lines: Vec<&str> = text.lines().collect();
-    let mut ctx = ShellContext::default();
+    let mut ctx = ShellContext::in_file(repo, path);
     let mut downloads = Downloads::default();
     let mut i = 0;
     while i < lines.len() {
@@ -304,61 +310,103 @@ fn make_vars(text: &str, vars: &HashMap<String, String>) -> String {
     .into_owned()
 }
 
-fn makefile(path: &str, text: &str, when: When, out: &mut Vec<Finding>) {
+/// A makefile rule, with variables and `$@`/`$<` filled in.
+#[derive(Debug, Default)]
+pub struct MakeRule {
+    pub names: Vec<String>,
+    pub deps: Vec<String>,
+    /// Commands with the line each starts on. Each runs in its own shell.
+    pub recipes: Vec<(usize, String)>,
+}
+
+/// The rules of a makefile, and the commands that run while make reads it (`$(shell …)`).
+/// `given` are variables set on the command line, which win over the makefile's own.
+pub fn make_rules(
+    text: &str,
+    given: &HashMap<String, String>,
+) -> (Vec<MakeRule>, Vec<(usize, String)>) {
     static SHELL_FN: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"\$\(shell\s+([^)]*(?:\([^)]*\)[^)]*)*)\)").expect("regex"));
     static SHELL_ASSIGN: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"^\s*[\w.-]+\s*!=\s*(.+)$").expect("regex"));
     static TARGET: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"^([^\s:#=]+)[^:=]*::?\s*([^\s=]*)(?:[^=]|$)").expect("regex")
+        Regex::new(r"^([^\s:#=][^:#=]*)::?([^=;#][^=;#]*|)(?:[;#]|$)").expect("regex")
     });
     static ASSIGN: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"^\s*(?:export\s+)?([\w.-]+)\s*(?::{0,3}|\?)=\s*([^\n]*)$").expect("regex")
     });
-    let ctx = ShellContext::default();
-    let mut downloads = Downloads::default();
-    let (mut target, mut first_dep) = (String::new(), String::new());
-    let mut vars: HashMap<String, String> = HashMap::new();
+    let mut rules: Vec<MakeRule> = vec![MakeRule::default()];
+    let mut at_read = Vec::new();
+    let mut vars = given.clone();
+    vars.entry("MAKE".into()).or_insert("make".into());
+    let words = |t: &str, vars: &HashMap<String, String>| -> Vec<String> {
+        let t = make_vars(t, vars);
+        t.split_whitespace()
+            .filter(|w| !matches!(*w, "\\" | "|"))
+            .map(str::to_string)
+            .collect()
+    };
     for (n, line) in joined_lines(text) {
         let line = line.as_str();
         if let Some(recipe) = line.strip_prefix('\t') {
             let recipe = recipe.trim_start_matches(['@', '-', '+']);
+            let Some(rule) = rules.last_mut() else {
+                continue;
+            };
+            let target = rule.names.first().map_or("", String::as_str);
+            let first_dep = rule.deps.first().map_or("", String::as_str);
             // `$$` is a literal `$`; `$@` and `$<` are the target and its first dependency.
             let recipe = recipe
                 .split("$$")
                 .map(|p| {
-                    let p = p.replace("$@", &target).replace("$<", &first_dep);
+                    let p = p.replace("$@", target).replace("$<", first_dep);
                     make_vars(&p, &vars)
                 })
                 .collect::<Vec<_>>()
                 .join("$");
-            shell_findings_with(
-                path,
-                &recipe,
-                n,
-                when,
-                "make-recipe",
-                &ctx,
-                &mut downloads,
-                out,
-            );
+            rule.recipes.push((n, recipe));
             continue;
         }
         if let Some(c) = ASSIGN.captures(line) {
             let value = make_vars(c[2].trim(), &vars);
-            if value.len() <= 1000 {
+            if value.len() <= 1000 && !given.contains_key(&c[1]) {
                 vars.insert(c[1].to_string(), value);
             }
         } else if let Some(c) = TARGET.captures(line) {
-            target = make_vars(&c[1], &vars);
-            first_dep = make_vars(&c[2], &vars);
+            rules.push(MakeRule {
+                names: words(&c[1], &vars),
+                deps: words(&c[2], &vars),
+                recipes: Vec::new(),
+            });
         }
         for c in SHELL_FN.captures_iter(line) {
-            shell_findings(path, &c[1], n, when, "make-shell", out);
+            at_read.push((n, c[1].to_string()));
         }
         if let Some(c) = SHELL_ASSIGN.captures(line) {
-            shell_findings(path, &c[1], n, when, "make-shell", out);
+            at_read.push((n, c[1].to_string()));
         }
+    }
+    (rules, at_read)
+}
+
+fn makefile(path: &str, text: &str, when: When, repo: &Arc<RepoView>, out: &mut Vec<Finding>) {
+    let ctx = ShellContext::in_dir_of(repo, path);
+    let mut downloads = Downloads::default();
+    let (rules, at_read) = make_rules(text, &HashMap::new());
+    for (n, recipe) in rules.iter().flat_map(|r| &r.recipes) {
+        shell_findings_with(
+            path,
+            recipe,
+            *n,
+            when,
+            "make-recipe",
+            &ctx,
+            &mut downloads,
+            out,
+        );
+    }
+    for (n, cmd) in &at_read {
+        shell_findings(path, cmd, *n, when, "make-shell", out);
     }
 }
 
@@ -405,9 +453,9 @@ fn cmake(path: &str, text: &str, when: When, out: &mut Vec<Finding>) {
     }
 }
 
-fn recipes(path: &str, text: &str, when: When, out: &mut Vec<Finding>) {
+fn recipes(path: &str, text: &str, when: When, repo: &Arc<RepoView>, out: &mut Vec<Finding>) {
     // justfile recipes are indented; Taskfile `cmds:` entries are YAML list items.
-    let ctx = ShellContext::default();
+    let ctx = ShellContext::in_dir_of(repo, path);
     let mut downloads = Downloads::default();
     for (n, line) in joined_lines(text) {
         let t = line.trim_start();

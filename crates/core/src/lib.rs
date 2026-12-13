@@ -14,6 +14,7 @@ pub mod finding;
 pub mod intent;
 pub mod llm;
 pub mod policy;
+pub mod repo;
 pub mod report;
 
 pub use engine::{Options, Report, Verdict, analyze};

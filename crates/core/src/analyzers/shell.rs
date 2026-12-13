@@ -8,14 +8,15 @@
 //! `bash -c`, `eval`). Regex backstops over the raw text catch what it misses.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 
 use regex::Regex;
 
 use crate::finding::{Capability, Severity, one_line};
+use crate::repo::RepoView;
 
 mod downloads;
-pub use downloads::Downloads;
+pub use downloads::{Called, Downloads};
 
 const MAX_DEPTH: usize = 6;
 const MAX_SCRIPT_CHARS: usize = 512 * 1024;
@@ -32,14 +33,77 @@ pub struct ShellHit {
     pub reasons: Vec<String>,
     /// What makes this the same finding in two versions of a script.
     pub key: String,
+    /// Other files that take part: where a download is written, and where it is run.
+    pub places: Vec<(String, usize)>,
 }
 
 #[derive(Debug, Default, Clone)]
 pub struct ShellContext {
     /// Environment variable names known (from the workflow) to carry secrets or tokens.
     pub sensitive_vars: HashSet<String>,
-    /// Environment variables with a constant value.
+    /// Environment variables with a constant value, and `inputs.NAME` for the inputs of a
+    /// local action.
     pub env: HashMap<String, String>,
+    /// The repository the script belongs to, to follow calls to its other files.
+    pub repo: Arc<RepoView>,
+    /// The file the script is in, and the directory it runs in (from the repository root).
+    pub file: String,
+    pub cwd: String,
+}
+
+impl ShellContext {
+    /// For commands in `file` that run from the repository root.
+    pub fn in_file(repo: &Arc<RepoView>, file: &str) -> Self {
+        ShellContext {
+            repo: repo.clone(),
+            file: file.to_string(),
+            ..Default::default()
+        }
+    }
+
+    /// For commands in `file` that run in its directory (makefiles, `package.json`).
+    pub fn in_dir_of(repo: &Arc<RepoView>, file: &str) -> Self {
+        ShellContext {
+            cwd: file.rsplit_once('/').map_or("", |(d, _)| d).to_string(),
+            ..Self::in_file(repo, file)
+        }
+    }
+}
+
+/// Is this a shell script, judged by its name or its first line?
+pub fn is_shell(path: &str, text: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    let name = lower.rsplit('/').next().unwrap_or(&lower);
+    let ext = name.rsplit_once('.').map(|(_, e)| e).unwrap_or("");
+    matches!(ext, "sh" | "bash" | "zsh" | "ksh" | "command")
+        || (!name.contains('.')
+            && text.lines().next().is_some_and(|l| {
+                l.starts_with("#!")
+                    && ["sh", "bash", "zsh", "dash", "ksh"].iter().any(|s| {
+                        l.ends_with(s)
+                            || l.contains(&format!("/{s} "))
+                            || l.contains(&format!("env {s}"))
+                    })
+            }))
+}
+
+/// The part of a script that is analyzed.
+fn truncated(script: &str) -> &str {
+    let mut end = script.len().min(MAX_SCRIPT_CHARS);
+    while !script.is_char_boundary(end) {
+        end -= 1;
+    }
+    &script[..end]
+}
+
+/// Only follow what a script downloads and runs, and what it calls (see
+/// [`Downloads::called`]).
+pub fn follow(script: &str, ctx: &ShellContext, downloads: &mut Downloads) -> Vec<ShellHit> {
+    let mut an = Analyzer::new(ctx);
+    let text = an.substitute_exprs(truncated(script));
+    an.follow_downloads(&text, ctx, downloads);
+    an.apply_suppression(&text);
+    an.finish()
 }
 
 /// Analyze a shell script. `${{ … }}` expressions are allowed and are treated as opaque
@@ -64,11 +128,7 @@ pub fn analyze_with(script: &str, ctx: &ShellContext, downloads: &mut Downloads)
             )
             .evidence(&format!("{} bytes", script.len())),
         );
-        let mut cut = MAX_SCRIPT_CHARS;
-        while !script.is_char_boundary(cut) {
-            cut -= 1;
-        }
-        script = &script[..cut];
+        script = truncated(script);
     }
     let text = an.substitute_exprs(script);
     // Two collection passes so taint propagates through chains like A=$(cat x); B=$A.
@@ -1320,6 +1380,35 @@ fn github_repo(url: &str) -> Option<String> {
         .then(|| format!("github.com/{owner}/{}", repo.trim_end_matches(".git")))
 }
 
+/// The part of a URL that says who is behind it: the host and, where one host serves
+/// everybody, the owner and repository. `None` when that is not known.
+fn site(url: &str) -> Option<&str> {
+    const SHARED: &[&str] = &[
+        "github.com",
+        "raw.githubusercontent.com",
+        "gist.githubusercontent.com",
+        "codeload.github.com",
+        "gitlab.com",
+        "bitbucket.org",
+        "storage.googleapis.com",
+        "s3.amazonaws.com",
+        "registry.npmjs.org",
+    ];
+    let start = url.find("://")? + 3;
+    let mut ends = url[start..].match_indices('/').map(|(i, _)| start + i);
+    let host_end = ends.next()?;
+    let end = if SHARED.contains(&&url[start..host_end]) {
+        ends.next()?;
+        ends.next()?
+    } else {
+        host_end
+    };
+    // `..` in the rest of the path could lead anywhere on the host.
+    let climbs = url.contains("..") || url.to_ascii_lowercase().contains("%2e");
+    let known = |s: &&str| !s.contains(['$', '@']) && !s.contains("__GHAEXPR");
+    Some(&url[..end]).filter(known).filter(|_| !climbs)
+}
+
 fn looks_like_url(s: &str) -> bool {
     s.contains("://")
         || s.starts_with("__GHAEXPR")
@@ -1350,6 +1439,7 @@ impl Hit {
             evidence: String::new(),
             reasons: Vec::new(),
             key: String::new(),
+            places: Vec::new(),
         })
     }
 
@@ -1434,7 +1524,12 @@ impl Analyzer {
             sensitive_vars,
             sensitive_files: HashSet::new(),
             decoded_files: HashSet::new(),
-            var_values: ctx.env.clone(),
+            var_values: ctx
+                .env
+                .iter()
+                .filter(|(_, v)| !v.contains("${{"))
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
             hits: Vec::new(),
         }
     }
@@ -1995,6 +2090,10 @@ impl Analyzer {
             let facts: Vec<Facts> = pl.elems.iter().map(|c| self.facts(c)).collect();
 
             for (j, cmd) in pl.elems.iter().enumerate() {
+                // `case "$1" in env)` names a value, not a command.
+                if cmd.pattern {
+                    continue;
+                }
                 let upstream = facts[..j].iter().fold(Facts::default(), |mut a, f| {
                     a.merge(*f);
                     a
@@ -2478,15 +2577,17 @@ impl Analyzer {
                 Some("github.repository") => "$GITHUB_REPOSITORY".to_string(),
                 Some("github.server_url") => "$GITHUB_SERVER_URL".to_string(),
                 Some("github.workspace") => "$GITHUB_WORKSPACE".to_string(),
+                Some("github.action_path") => "$GITHUB_ACTION_PATH".to_string(),
                 Some("runner.temp") => "$RUNNER_TEMP".to_string(),
-                Some(e) => e
-                    .strip_prefix("env.")
-                    .and_then(|name| ctx.env.get(name))
+                Some(e) => ctx
+                    .env
+                    .get(e.strip_prefix("env.").unwrap_or(e))
+                    .filter(|v| !v.contains("${{"))
                     .map_or_else(|| c[0].to_string(), String::clone),
                 None => c[0].to_string(),
             }
         });
-        let (runs, complete) = downloads::Flow::new(known, &ctx.env).run(&text);
+        let (runs, complete) = downloads::Flow::new(known, ctx).run(&text);
         // Addresses on one line that lead to the same place are one finding.
         let mut seen = HashSet::new();
         let mut groups: Vec<(downloads::DownloadRun, Severity, String, Vec<String>)> = Vec::new();
@@ -2523,6 +2624,12 @@ impl Analyzer {
             }
             if r.installed_only {
                 hit = hit.because("it is made executable here, for a later step to run");
+            }
+            for (what, place) in [("downloaded in", &r.written_in), ("run in", &r.run_in)] {
+                if let Some((file, line)) = place {
+                    hit = hit.because(format!("{what} {file}:{line}"));
+                    hit.0.places.push((file.clone(), *line));
+                }
             }
             self.hit(hit);
         }

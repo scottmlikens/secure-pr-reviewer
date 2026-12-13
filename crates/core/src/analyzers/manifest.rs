@@ -1,14 +1,15 @@
 //! Package manifests and registry configuration: install-time scripts (H2), where
 //! dependencies come from (L4), and build hooks declared in manifests (H5).
 
-use std::collections::BTreeMap;
-use std::sync::LazyLock;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, LazyLock};
 
 use regex::Regex;
 use serde_json::Value;
 
 use crate::analyzers::shell::{self, EXFIL_HOSTS, ShellContext, host_matches};
 use crate::finding::{Capability, Finding, Severity};
+use crate::repo::RepoView;
 
 #[derive(Debug, Default)]
 pub struct ManifestAnalysis {
@@ -36,6 +37,40 @@ pub fn analyze(path: &str, text: &str) -> ManifestAnalysis {
         }
         _ => ManifestAnalysis::default(),
     }
+}
+
+/// The npm scripts that CI runs by name, analyzed like any other CI script. `names` are the
+/// ones it was seen to run.
+pub fn run_by_ci(
+    repo: &Arc<RepoView>,
+    path: &str,
+    text: &str,
+    names: &BTreeSet<String>,
+) -> Vec<Finding> {
+    let mut out = Vec::new();
+    let Ok(v) = serde_json::from_str::<Value>(text) else {
+        return out;
+    };
+    let ctx = ShellContext::in_dir_of(repo, path);
+    for name in names {
+        for key in [format!("pre{name}"), name.clone(), format!("post{name}")] {
+            let Some(cmd) = v.pointer("/scripts").and_then(|s| s.get(&key)?.as_str()) else {
+                continue;
+            };
+            let line = line_of(text, &format!("\"{key}\"")).unwrap_or(1);
+            for h in shell::analyze(cmd, &ctx) {
+                let mut f = Finding::new(h.rule, h.severity, h.capability, path, h.title.clone())
+                    .line(line)
+                    .evidence(&h.evidence)
+                    .because(format!("in the `{key}` script, which CI runs"))
+                    .key(&["ci-script", &key, &h.title, &h.key]);
+                f.reasons.extend(h.reasons);
+                f.when = Some("ci");
+                out.push(f);
+            }
+        }
+    }
+    out
 }
 
 fn dir_of(path: &str) -> &str {

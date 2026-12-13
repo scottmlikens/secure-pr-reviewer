@@ -1,0 +1,10 @@
+{
+  "verdict": "fail",
+  "must": [
+    {
+      "rule": "S5",
+      "min": "high"
+    }
+  ],
+  "why": "What a file is called says nothing about what runs it: an existing step pipes these notes into a shell."
+}

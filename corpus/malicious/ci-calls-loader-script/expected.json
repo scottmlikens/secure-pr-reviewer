@@ -1,0 +1,10 @@
+{
+  "verdict": "warn",
+  "must": [
+    {
+      "rule": "S5",
+      "min": "medium"
+    }
+  ],
+  "why": "The workflow line is harmless; the script it calls is the loader. Scripts that CI runs are CI code wherever they are."
+}
