@@ -75,7 +75,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false # checks out the base branch, never the PR
-      - uses: scottmlikens/secure-pr-reviewer@5d3fa28bceb335c05a63328d370e51cd883521bf # v0.3.0
+      - uses: scottmlikens/secure-pr-reviewer@dad2f35cacd12732b0b51efc48567f2a10deb8bc # v0.4.0
         with:
           fail-on: high # info, low, medium, high (default) or critical
           # Rules only by default. To add an AI review, pick one (see "AI review" below):
@@ -126,7 +126,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: scottmlikens/secure-pr-reviewer@5d3fa28bceb335c05a63328d370e51cd883521bf # v0.3.0
+      - uses: scottmlikens/secure-pr-reviewer@dad2f35cacd12732b0b51efc48567f2a10deb8bc # v0.4.0
 ```
 
 **What the action does:**
