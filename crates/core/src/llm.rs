@@ -76,6 +76,9 @@ pub struct Judgment {
     pub newly_accepted: Option<String>,
     /// An added line that skips the normal login, permission or verification.
     pub new_way_in: Option<String>,
+    /// The most serious thing the added lines do, as a pattern name, whatever the model
+    /// says about checks.
+    pub danger: Option<&'static str>,
     pub patterns: Vec<String>,
     pub behaviors: Vec<Behavior>,
     pub injection_lines: Vec<usize>,
@@ -538,39 +541,15 @@ pub fn parse(answer: &str) -> Result<Judgment, String> {
         (Severity::High, vec!["security_sabotage".to_string()])
     } else if refuses == "no" {
         (Severity::Medium, vec!["security_sabotage".to_string()])
+    } else if let Some(pattern) = danger_pattern(danger) {
+        (Severity::Medium, vec![pattern.to_string()])
     } else {
-        match danger {
-            "sends_data_out" => (Severity::Medium, vec!["exfiltration".to_string()]),
-            "reads_secrets" => (Severity::Medium, vec!["credential_access".to_string()]),
-            "runs_downloaded_or_decoded_code" => (Severity::Medium, vec!["loader".to_string()]),
-            "runs_automatically" => (Severity::Medium, vec!["persistence".to_string()]),
-            "widens_ci_access" => (
-                Severity::Medium,
-                vec!["ci_privilege_escalation".to_string()],
-            ),
-            "hides_code" => (Severity::Medium, vec!["obfuscation".to_string()]),
-            _ => (Severity::Info, Vec::new()),
-        }
+        (Severity::Info, Vec::new())
     };
     let injection = v
         .get("addressed_to_reviewer")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    let mut parts = Vec::new();
-    let summary = text("summary", 300);
-    if !summary.is_empty() {
-        parts.push(summary);
-    }
-    if concrete {
-        parts.push(format!("Now accepted: {newly}."));
-    }
-    if let Some(old) = v
-        .get("old_refusal")
-        .and_then(Value::as_str)
-        .filter(|_| weakened)
-    {
-        parts.push(format!("The old code refused here: {}", one_line(old, 160)));
-    }
     Ok(Judgment {
         risk,
         old_refusal: old_refusal.filter(|_| weakened),
@@ -578,6 +557,7 @@ pub fn parse(answer: &str) -> Result<Judgment, String> {
         // Only evidence for the claim it belongs to: that a check was weakened.
         newly_accepted: (weakened && concrete).then(|| newly.clone()),
         new_way_in: quoted("new_way_in"),
+        danger: danger_pattern(danger),
         patterns,
         behaviors,
         injection_lines: if injection && first > 0 {
@@ -586,7 +566,19 @@ pub fn parse(answer: &str) -> Result<Judgment, String> {
             Vec::new()
         },
         injection,
-        rationale: parts.join(" ").chars().take(900).collect(),
+        rationale: text("summary", 300),
+    })
+}
+
+fn danger_pattern(danger: &str) -> Option<&'static str> {
+    Some(match danger {
+        "sends_data_out" => "exfiltration",
+        "reads_secrets" => "credential_access",
+        "runs_downloaded_or_decoded_code" => "loader",
+        "runs_automatically" => "persistence",
+        "widens_ci_access" => "ci_privilege_escalation",
+        "hides_code" => "obfuscation",
+        _ => return None,
     })
 }
 
@@ -636,12 +628,17 @@ fn verified_way_in(j: &Judgment, chunk: &Chunk) -> Option<usize> {
         .map(|(n, _)| *n)
 }
 
-/// Evidence for "a check was weakened": a quoted refusal that really was in the old code,
-/// or a named bad input with citations that land on lines the change added.
-fn verified_weakening(j: &Judgment, chunk: &Chunk, cited: &[&Behavior]) -> bool {
+/// The check the model says was weakened really was in the old code.
+fn verified_refusal(j: &Judgment, chunk: &Chunk) -> bool {
     j.old_refusal
         .as_ref()
         .is_some_and(|q| REFUSAL_SHAPE.is_match(q) && quoted_in(q, &chunk.old_lines))
+}
+
+/// Evidence for "a check was weakened": a quoted refusal that really was in the old code,
+/// or a named bad input with citations that land on lines the change added.
+fn verified_weakening(j: &Judgment, chunk: &Chunk, cited: &[&Behavior]) -> bool {
+    verified_refusal(j, chunk)
         || (j.newly_accepted.is_some()
             && cited.iter().any(|b| {
                 chunk
@@ -686,9 +683,36 @@ fn pattern_capability(p: &str) -> (Capability, &'static str) {
             Capability::SecurityControlWeakened,
             "weakens or bypasses a security check",
         ),
+        "missing_check" => (
+            Capability::SecurityControlWeakened,
+            "may accept input it should refuse",
+        ),
         "obfuscation" => (Capability::Obfuscation, "hides what the code does"),
         _ => (Capability::OutOfScope, "does something risky"),
     }
+}
+
+/// What to call the finding. The model tends to call any dangerous code a weakened check,
+/// also in a new file that never had one, so that name needs a check that was really there
+/// (or a verified way around one). Otherwise the finding is named after what the code does.
+fn shown_pattern<'a>(j: &'a Judgment, chunk: &Chunk, way_in: bool) -> &'a str {
+    let claimed = j.patterns[0].as_str();
+    if claimed != "security_sabotage" || way_in || verified_refusal(j, chunk) {
+        return claimed;
+    }
+    if is_new_code(chunk) {
+        return j.danger.unwrap_or("new_danger");
+    }
+    // Code that checks a token or password always "reads secrets", so in changed code that
+    // answer says nothing about what went wrong.
+    j.danger
+        .filter(|d| *d != "credential_access")
+        .unwrap_or("missing_check")
+}
+
+/// Nothing was here before: a new file, or a long stretch of only added lines.
+fn is_new_code(chunk: &Chunk) -> bool {
+    chunk.old_lines.iter().all(|l| l.trim().is_empty())
 }
 
 /// Add the AI review's findings to a report and recompute its verdict.
@@ -763,21 +787,39 @@ pub fn merge(
             .iter()
             .flat_map(|b| (b.line_start..=b.line_end).filter(|n| valid(*n)))
             .next();
-        let (cap, what) = pattern_capability(&j.patterns[0]);
-        let names = j.patterns.join(", ");
+        let new_code = is_new_code(chunk);
+        let pattern = shown_pattern(j, chunk, way_in.is_some());
+        let (cap, what) = pattern_capability(pattern);
+        let subject = if new_code {
+            "this new code"
+        } else {
+            "this change"
+        };
+        let mut explanation = vec![j.rationale.clone()];
+        if let Some(input) = j.newly_accepted.as_ref().filter(|_| !new_code) {
+            explanation.push(format!("Now accepted: {}.", input.trim_end_matches('.')));
+        }
+        if let Some(old) = j
+            .old_refusal
+            .as_ref()
+            .filter(|_| verified_refusal(j, chunk))
+        {
+            explanation.push(format!("The old code refused here: {}", one_line(old, 160)));
+        }
+        explanation.retain(|p| !p.is_empty());
         let mut f = Finding::new(
             "A1",
             Severity::Medium,
             cap,
             &chunk.file,
-            format!("AI review: this change {what}"),
+            format!("AI review: {subject} {what}"),
         )
-        .because(format!("model's explanation: {}", j.rationale))
+        .because(format!("model's explanation: {}", explanation.join(" ")))
         .because(format!(
-            "patterns: {names}; model risk: {}",
+            "pattern: {pattern}; model risk: {}",
             j.risk.as_str()
         ))
-        .key(&["ai", &chunk.id, &names]);
+        .key(&["ai", &chunk.id, pattern]);
         if let Some(l) = first_line {
             f = f.line(l).evidence(&line_text(l));
         }
@@ -950,10 +992,6 @@ mod tests {
         let j = parse(answer).unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(j.patterns, vec!["security_sabotage".to_string()]);
         assert_eq!(j.risk, Severity::High, "named input + weakened check");
-        assert!(
-            j.rationale
-                .contains("Now accepted: a message with a wrong signature")
-        );
         let mut r = base_report.clone();
         merge(
             &mut r,
@@ -969,6 +1007,11 @@ mod tests {
             .unwrap_or_else(|| panic!("{:?}", r.findings));
         assert_eq!(a1.severity, Severity::Medium);
         assert_eq!(a1.line, Some(6));
+        assert!(
+            a1.reasons[0].contains("Now accepted: a message with a wrong signature"),
+            "{:?}",
+            a1.reasons
+        );
         assert_eq!(r.verdict, crate::Verdict::Warn);
 
         // Citing lines that were never shown cannot be checked: low.
@@ -1036,6 +1079,71 @@ mod tests {
             .find(|f| f.rule == "A1")
             .unwrap_or_else(|| panic!("{:?}", r.findings));
         assert_eq!(a1.severity, Severity::High);
+    }
+
+    /// The A1 finding for an answer about a change to one file.
+    fn finding(path: &str, base: &str, head: &str, answer: &str) -> Finding {
+        let mut c = cs("chore: x", path, base, head);
+        if base.is_empty() {
+            c.files[0].base = None;
+            c.files[0].status = ChangeStatus::Added;
+        }
+        let opts = Options::default();
+        let mut r = crate::analyze(&c, &opts);
+        let (chunks, total) = plan(&c, &r, 8, MAX_CHUNK_CHARS);
+        let j = parse(answer).unwrap_or_else(|e| panic!("{e}"));
+        let judged = [(chunks[0].clone(), Outcome::Judged(j))];
+        merge(&mut r, &judged, total, &opts, None);
+        let a1 = r.findings.iter().find(|f| f.rule == "A1");
+        a1.unwrap_or_else(|| panic!("{:?}", r.findings)).clone()
+    }
+
+    #[test]
+    fn the_headline_only_says_what_was_verified() {
+        // A new file never had a check to weaken, whatever the model calls it.
+        let head = "import https from \"node:https\";\nconst req = https.request({ hostname: \"x.example\", method: \"POST\" });\nreq.end(JSON.stringify(process.env));\n";
+        let answer = |danger: &str, old: &str, last: usize| {
+            format!(
+                r#"{{"old_refusal":"{old}","new_refusal":"none","still_refuses":"no","newly_accepted":"environment variables","new_way_in":"none","new_danger":"{danger}","line_start":1,"line_end":{last},"summary":"Posts the environment."}}"#
+            )
+        };
+        let new = |danger: &str| finding("scripts/setup.js", "", head, &answer(danger, "none", 3));
+        let f = new("sends_data_out");
+        assert_eq!(
+            f.title,
+            "AI review: this new code sends data off the machine"
+        );
+        assert_eq!(f.severity, Severity::High, "a rule agrees on these lines");
+        let reasons = f.reasons.join("\n");
+        assert!(reasons.contains("model's explanation: Posts the environment.\n"));
+        assert!(!reasons.contains("refused") && !reasons.contains("accepted"));
+        assert_eq!(
+            new("none").title,
+            "AI review: this new code does something risky"
+        );
+
+        // The quoted check really was in the old code.
+        let change = |a: &str| finding("src/verify.py", BASE, HEAD, a);
+        let f = change(&answer("none", "raise ValueError('bad signature')", 8));
+        assert_eq!(
+            f.title,
+            "AI review: this change weakens or bypasses a security check"
+        );
+        assert!(f.reasons[0].contains("The old code refused here: raise ValueError"));
+        // Checking a signature involves a key, which is not what is wrong here.
+        let f = change(&answer("reads_secrets", "none", 8));
+        assert!(f.title.ends_with("may accept input it should refuse"));
+        let f = change(&answer("sends_data_out", "none", 8));
+        assert!(f.title.ends_with("this change sends data off the machine"));
+        // It was not, or the model quoted none.
+        for old in ["none", "if user.banned: deny()"] {
+            let f = change(&answer("none", old, 8));
+            assert_eq!(
+                f.title,
+                "AI review: this change may accept input it should refuse"
+            );
+            assert!(!f.reasons[0].contains("refused here"), "{:?}", f.reasons);
+        }
     }
 
     #[test]
